@@ -152,6 +152,14 @@ let record fields =
 let render_iter_var env (id, values) =
   typed (var_name id.it) (render_type env (iter_element values.note))
 
+let substitute_indexed substitute index vars body =
+  let i = VarE index $$ index.at % (NumT `NatT $ index.at) in
+  let subst = List.fold_left (fun subst (id, values) ->
+    let value = IdxE (values, i) $$ values.at % iter_element values.note in
+    Il.Subst.add_varid subst id value
+  ) Il.Subst.empty vars in
+  if vars = [] then body else substitute subst body
+
 let rec render_exp env e =
   let render = render_exp env in
   let result_type = render_type env e.note in
@@ -189,10 +197,11 @@ let rec render_exp env e =
       | Some (_, [{it = InstD (_, _, {it = StructT fields; _}); _}]) -> fields
       | _ -> error e.at "composition requires a record"
     in
+    let left, right = render x, render y in
     let fields = List.map (fun (a, (ty, _, _), _) ->
       let f = field name a in
       let get = accessor name a in
-      let lhs, rhs = app get ["st_left"], app get ["st_right"] in
+      let lhs, rhs = app get [left], app get [right] in
       let value =
         match (reduced env ty).it with
         | IterT (_, Opt) -> app "st_option_append" [lhs; rhs]
@@ -200,8 +209,7 @@ let rec render_exp env e =
         | _ -> error e.at ("field " ^ atom a ^ " is not appendable")
       in f, value
     ) fields in
-    parens ("let st_left = " ^ render x ^ " in let st_right = " ^ render y ^
-      " in " ^ record fields)
+    parens (record fields)
   | ListE es -> "[" ^ String.concat "; " (List.map render es) ^ "]"
   | LiftE x -> app "st_option_list" [render x]
   | MemE (x, xs) -> app "MEM" [render x; render xs]
@@ -218,7 +226,7 @@ let rec render_exp env e =
     typed (app name (List.filter_map (render_arg env) args)) result_type
   | IterE (x, (ListN (n, Some i), vars)) ->
     let index = var_name i.it in
-    let body = render_indexed env index vars (render x) in
+    let body = render (substitute_indexed Il.Subst.subst_exp i vars x) in
     app "GENLIST" [lambda [index] body; render n]
   | IterE (x, (ListN (n, None), [])) -> app "REPLICATE" [render n; render x]
   | IterE (x, (_, [])) -> render x
@@ -237,11 +245,6 @@ let rec render_exp env e =
     app op (fn :: args)
   | CvtE (x, a, b) -> convert e.at a b (render x)
   | SubE _ -> error e.at "subtyping must be removed before emission"
-
-and render_indexed env index vars body =
-  List.fold_right (fun (id, values) body ->
-    parens ("let " ^ var_name id.it ^ " = " ^ app "EL" [index; render_exp env values] ^ " in " ^ body)
-  ) vars body
 
 and render_arg env a =
   match a.it with
@@ -284,7 +287,7 @@ let rec render_prem env p =
   | NegPr p -> parens ("~" ^ render_prem env p)
   | IterPr (p, (ListN (n, Some i), vars)) ->
     let index = var_name i.it in
-    let body = render_indexed env index vars (render_prem env p) in
+    let body = render_prem env (substitute_indexed Il.Subst.subst_prem i vars p) in
     parens ("!" ^ index ^ ". " ^ infix "==>" (infix "<" index (render n)) body)
   | IterPr (p, (_, [])) -> render_prem env p
   | IterPr (p, (iter, vars)) ->
