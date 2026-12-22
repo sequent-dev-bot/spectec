@@ -23,7 +23,9 @@ HOL type for SpecTec type `T`. Use `(* bind def f *)` to supply the HOL
 constant for SpecTec function `$f` when it requires an external definition.
 Write each marker on its own line. The generated script checks the constant
 against the translated function signature. Missing and unused bindings
-produce errors.
+produce errors. Generated names follow the SpecTec names wherever HOL4
+allows them. For example, constructors with the same name in different
+types are qualified by their type.
 
 The Wasm 2.0 bindings use HOL4 integer, bit, and IEEE float libraries.
 Computational floating-point operations retain both signs and all

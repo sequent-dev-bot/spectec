@@ -6,29 +6,39 @@ module NameSet = Set.Make (String)
 
 let error at = Util.Error.error at "HOL4 translation"
 
-let escape name =
-  String.to_seq name |> Seq.map (function
-    | ('a' .. 'z' | 'A' .. 'Z' | '0' .. '9') as c -> String.make 1 c
-    | '_' -> "_u"
-    | c -> Printf.sprintf "_%02x" (Char.code c)
-  ) |> List.of_seq |> String.concat ""
-
-let typ_name id = "st_t_" ^ escape id
-let fun_name id = "st_f_" ^ escape id
-let rel_name id = "st_r_" ^ escape id
-let var_name id = "v_" ^ escape id
-let type_var id = "'a_" ^ escape id
-
-let member_name kind owner name = "st_" ^ kind ^ "_" ^ escape owner ^ "__" ^ escape name
-
 let parens s = "(" ^ s ^ ")"
-let app head = function
-  | [] -> head
-  | args -> parens (String.concat " " (head :: args))
-
 let typed term ty = parens (term ^ " : " ^ ty)
-let infix op a b = parens (a ^ " " ^ op ^ " " ^ b)
-let lambda vars body = parens ("\\" ^ String.concat " " vars ^ ". " ^ body)
+
+type term = {text : string; precedence : int}
+
+let term precedence text = {text; precedence}
+let atom_term = term max_int
+let at_prec precedence t = if t.precedence < precedence then parens t.text else t.text
+
+let app head = function
+  | [] -> atom_term head
+  | args -> term 2000 (String.concat " " (head :: List.map (at_prec 2001) args))
+
+let infix op a b =
+  let p, lhs, rhs = match op with
+    | "<=>" -> 100, 101, 101
+    | "==>" -> 200, 201, 200
+    | "\\/" -> 300, 301, 300
+    | "/\\" -> 400, 401, 400
+    | "=" | "<>" | "<" | ">" | "<=" | ">=" -> 450, 451, 451
+    | "++" -> 480, 480, 481
+    | "::" -> 490, 491, 490
+    | "+" | "-" -> 500, 500, 501
+    | "*" | "/" | "DIV" | "MOD" -> 600, 600, 601
+    | "**" -> 700, 701, 700
+    | _ -> invalid_arg ("HOL4 infix: " ^ op)
+  in
+  term p (at_prec lhs a ^ " " ^ op ^ " " ^ at_prec rhs b)
+
+let annotate t ty = atom_term (typed (at_prec 900 t) ty)
+let select value field = term 2500 (at_prec 2500 value ^ "." ^ field)
+let lambda vars body = term 0 ("\\" ^ String.concat " " vars ^ ". " ^ body.text)
+let forall vars body = term 0 ("!" ^ String.concat " " vars ^ ". " ^ body.text)
 
 let tuple sep empty = function
   | [] -> empty
@@ -44,20 +54,26 @@ let num_type = function
   | `RatT -> "rat"
   | `RealT -> "real"
 
-let number n ty = typed (Z.to_string n) ty
+let number n = atom_term (Z.to_string n)
 let numeral at = function
-  | `Nat n -> number n "num"
-  | `Int n -> if Z.sign n < 0 then parens ("-" ^ number (Z.neg n) "int") else number n "int"
+  | `Nat n -> number n
+  | `Int n -> annotate (number n) "int"
   | `Rat q when Q.is_real q ->
     let n, d = Q.(num q, den q) in
-    let t = infix "/" (number (Z.abs n) "rat") (number d "rat") in
-    if Z.sign n < 0 then parens ("-" ^ t) else t
+    annotate (infix "/" (number n) (number d)) "rat"
   | `Rat _ -> error at "nonfinite rational literal"
   | `Real _ -> error at "real literal"
 
 type binding = {body : string; at : region}
 type bindings = {types : binding Names.t; functions : binding Names.t}
-type env = {il : Il.Env.t; wf_lemmas : NameSet.t}
+type env = {il : Il.Env.t; names : Hol_names.t; wf_lemmas : NameSet.t}
+
+let typ_name env = Hol_names.type_name env.names
+let fun_name env = Hol_names.function_name env.names
+let rel_name env = Hol_names.relation_name env.names
+let var_name env = Hol_names.variable env.names
+let constructor env = Hol_names.constructor env.names
+let field env = Hol_names.field env.names
 
 let reduced env ty =
   let Ok t | Error t = Il.Eval.reduce_typ env.il ty in t
@@ -67,28 +83,16 @@ let owner env ty =
   | VarT (id, _) -> id.it
   | _ -> error ty.at ("expected a named type, got " ^ Il.Print.string_of_typ ty)
 
-let atom a =
-  match a.it with
-  | Xl.Atom.Atom s -> s
-  | _ -> Xl.Atom.to_string a
-
-let constructor owner mixop =
-  let name = Xl.Mixop.flatten mixop |> List.concat |> List.map atom |> String.concat "" in
-  member_name "c" owner name
-
-let field owner a = member_name "p" owner (atom a)
-let accessor owner a = typ_name owner ^ "_" ^ field owner a
-
 let rec render_type env t =
   let render = render_type env in
   match t.it with
-  | VarT (id, []) when not (Il.Env.mem_typ env.il id) -> type_var id.it
-  | VarT (id, []) -> typ_name id.it
+  | VarT (id, []) when not (Il.Env.mem_typ env.il id) -> Hol_names.type_variable id.it
+  | VarT (id, []) -> typ_name env id.it
   | VarT (id, args) ->
     let args = List.map (fun a ->
       match a.it with TypA t -> render t | _ -> error a.at "dependent type argument"
     ) args in
-    parens (String.concat " " [tuple ", " "" args; typ_name id.it])
+    parens (String.concat " " [tuple ", " "" args; typ_name env id.it])
   | BoolT -> "bool"
   | NumT n -> num_type n
   | TextT -> "string"
@@ -147,10 +151,10 @@ let convert at src dst value =
   | _ -> error at "unsupported numeric conversion"
 
 let record fields =
-  "<| " ^ String.concat "; " (List.map (fun (f, v) -> f ^ " := " ^ v) fields) ^ " |>"
+  atom_term ("<| " ^ String.concat "; " (List.map (fun (f, v) -> f ^ " := " ^ v.text) fields) ^ " |>")
 
 let render_iter_var env (id, values) =
-  typed (var_name id.it) (render_type env (iter_element values.note))
+  typed (var_name env id.it) (render_type env (iter_element values.note))
 
 let substitute_indexed substitute index vars body =
   let i = VarE index $$ index.at % (NumT `NatT $ index.at) in
@@ -162,18 +166,19 @@ let substitute_indexed substitute index vars body =
 
 let rec render_exp env e =
   let render = render_exp env in
-  let result_type = render_type env e.note in
   match e.it with
-  | VarE id -> typed (var_name id.it) result_type
-  | BoolE b -> if b then "T" else "F"
+  | VarE id -> atom_term (var_name env id.it)
+  | BoolE b -> atom_term (if b then "T" else "F")
   | NumE n -> numeral e.at n
-  | TextE s -> "\"" ^ String.escaped s ^ "\""
-  | UnE (`NotOp, _, x) -> parens ("~" ^ render x)
+  | TextE s -> atom_term ("\"" ^ String.escaped s ^ "\"")
+  | UnE (`NotOp, _, x) -> term 900 ("~" ^ at_prec 901 (render x))
   | UnE (`PlusOp, _, x) -> render x
-  | UnE (`MinusOp, _, x) -> parens ("-" ^ render x)
+  | UnE (`MinusOp, _, x) -> term 900 ("-" ^ at_prec 901 (render x))
   | BinE (op, ty, x, y) -> binop e.at op ty (render x) (render y)
   | CmpE (op, _, x, y) -> infix (comparison op) (render x) (render y)
-  | TupE es -> tuple ", " "()" (List.map render es)
+  | TupE es -> (match es with
+    | [x] -> render x
+    | _ -> atom_term (tuple ", " "()" (List.map (fun x -> (render x).text) es)))
   | ProjE (x, i) ->
     let rec project i n value =
       if n = 1 then value
@@ -182,15 +187,14 @@ let rec render_exp env e =
     in
     project i (List.length (tuple_types x.note)) (render x)
   | CaseE (m, x, _) ->
-    app (constructor (owner env e.note) m) (List.map render (tuple_exps x))
+    app (constructor env (owner env e.note) m) (List.map render (tuple_exps x))
   | UncaseE _ -> error e.at "uncase must be removed before emission"
-  | OptE None -> typed "NONE" result_type
+  | OptE None -> atom_term "NONE"
   | OptE (Some x) -> app "SOME" [render x]
   | TheE x -> app "THE" [render x]
   | StrE (fields, _) ->
-    let name = owner env e.note in
-    parens (record (List.map (fun (a, x) -> field name a, render x) fields))
-  | DotE (x, a) -> app (accessor (owner env x.note) a) [render x]
+    record (List.map (fun (a, x) -> field env a, render x) fields)
+  | DotE (x, a) -> select (render x) (field env a)
   | CompE (x, y) ->
     let name = owner env e.note in
     let fields = match Il.Env.find_opt_typ env.il (name $ e.at) with
@@ -199,18 +203,17 @@ let rec render_exp env e =
     in
     let left, right = render x, render y in
     let fields = List.map (fun (a, (ty, _, _), _) ->
-      let f = field name a in
-      let get = accessor name a in
-      let lhs, rhs = app get [left], app get [right] in
+      let f = field env a in
+      let lhs, rhs = select left f, select right f in
       let value =
         match (reduced env ty).it with
         | IterT (_, Opt) -> app "st_option_append" [lhs; rhs]
         | IterT _ -> infix "++" lhs rhs
-        | _ -> error e.at ("field " ^ atom a ^ " is not appendable")
+        | _ -> error e.at ("field " ^ Hol_names.atom a ^ " is not appendable")
       in f, value
     ) fields in
-    parens (record fields)
-  | ListE es -> "[" ^ String.concat "; " (List.map render es) ^ "]"
+    record fields
+  | ListE es -> atom_term ("[" ^ String.concat "; " (List.map (fun x -> (render x).text) es) ^ "]")
   | LiftE x -> app "st_option_list" [render x]
   | MemE (x, xs) -> app "MEM" [render x; render xs]
   | LenE x -> app "LENGTH" [render x]
@@ -220,12 +223,12 @@ let rec render_exp env e =
   | SliceE (xs, i, n) -> app "st_slice" [render xs; render i; render n]
   | UpdE (x, p, y) -> render_update env (render x) p (fun _ -> render y)
   | ExtE (x, p, y) -> render_update env (render x) p (fun old -> infix "++" old (render y))
-  | IfE (c, x, y) -> parens ("if " ^ render c ^ " then " ^ render x ^ " else " ^ render y)
+  | IfE (c, x, y) -> term 0 ("if " ^ (render c).text ^ " then " ^ (render x).text ^ " else " ^ (render y).text)
   | CallE (id, args) ->
-    let name = if Il.Env.mem_def env.il id then fun_name id.it else var_name id.it in
-    typed (app name (List.filter_map (render_arg env) args)) result_type
+    let name = if Il.Env.mem_def env.il id then fun_name env id.it else var_name env id.it in
+    app name (List.filter_map (render_arg env) args)
   | IterE (x, (ListN (n, Some i), vars)) ->
-    let index = var_name i.it in
+    let index = var_name env i.it in
     let body = render (substitute_indexed Il.Subst.subst_exp i vars x) in
     app "GENLIST" [lambda [index] body; render n]
   | IterE (x, (ListN (n, None), [])) -> app "REPLICATE" [render n; render x]
@@ -250,7 +253,7 @@ and render_arg env a =
   match a.it with
   | ExpA e -> Some (render_exp env e)
   | TypA _ -> None
-  | DefA id -> Some (if Il.Env.mem_def env.il id then fun_name id.it else var_name id.it)
+  | DefA id -> Some (atom_term (if Il.Env.mem_def env.il id then fun_name env id.it else var_name env id.it))
   | GramA _ -> error a.at "grammar argument"
 
 and render_update env value path change =
@@ -264,31 +267,52 @@ and render_update env value path change =
     | [] -> change value
     | p :: rest ->
       let render = render_exp env in
-      let next = "st_old_" ^ string_of_int depth in
-      let body = update (depth + 1) next rest in
+      let next = Hol_names.temporary env.names "old" depth in
+      let body = update (depth + 1) (atom_term next) rest in
       match p.it with
-      | DotP (base, a) ->
-        let get = accessor (owner env base.note) a in
-        app (get ^ "_fupd") [lambda [next] body; value]
+      | DotP (_, a) ->
+        term 460 (at_prec 461 value ^ " with " ^ field env a ^
+          " updated_by " ^ at_prec 461 (lambda [next] body))
       | IdxP (_, i) -> app "st_update" [lambda [next] body; render i; value]
       | SliceP (_, i, n) -> app "st_update_slice" [lambda [next] body; render i; render n; value]
       | RootP -> assert false
   in
   update 0 value (steps path [])
 
-let relation_call env id args e =
-  app (rel_name id.it) (List.filter_map (render_arg env) args @ List.map (render_exp env) (tuple_exps e))
+let rec needs_type env e =
+  match e.it with
+  | VarE _ | BoolE _ | TextE _ | NumE (`Int _ | `Rat _) | CmpE _ | CvtE _ -> false
+  | CallE (_, args) -> List.exists (fun a -> match a.it with TypA _ -> true | _ -> false) args
+  | CaseE _ -> (match (reduced env e.note).it with VarT (_, []) -> false | _ -> true)
+  | OptE (Some x) -> needs_type env x
+  | ListE xs -> List.for_all (needs_type env) xs
+  | _ -> true
+
+let relation_call ?types env id args e =
+  let values = tuple_exps e in
+  let render = render_exp env in
+  let values = match types with
+    | None -> List.map render values
+    | Some ts ->
+      (* HOL4 reads the relation's signature from its rules. Fix the types
+         of the first conclusion's arguments with no typed binder. *)
+      List.map2 (fun t x ->
+        let value = render x in
+        if needs_type env x then annotate value (render_type env t) else value
+      ) ts values
+  in
+  app (rel_name env id.it) (List.filter_map (render_arg env) args @ values)
 
 let rec render_prem env p =
   let render = render_exp env in
   match p.it with
   | IfPr e -> render e
   | RulePr (id, args, _, e) -> relation_call env id args e
-  | NegPr p -> parens ("~" ^ render_prem env p)
+  | NegPr p -> term 900 ("~" ^ at_prec 901 (render_prem env p))
   | IterPr (p, (ListN (n, Some i), vars)) ->
-    let index = var_name i.it in
+    let index = var_name env i.it in
     let body = render_prem env (substitute_indexed Il.Subst.subst_prem i vars p) in
-    parens ("!" ^ index ^ ". " ^ infix "==>" (infix "<" index (render n)) body)
+    forall [index] (infix "==>" (infix "<" (atom_term index) (render n)) body)
   | IterPr (p, (_, [])) -> render_prem env p
   | IterPr (p, (iter, vars)) ->
     let fn = lambda (List.map (render_iter_var env) vars) (render_prem env p) in
@@ -315,15 +339,15 @@ let datatype env id t =
   match t.it with
   | VariantT cases ->
     let cases = List.map (fun (m, (ty, _, _), _) ->
-      constructor id.it m, List.map render (tuple_types ty)
+      constructor env id.it m, List.map render (tuple_types ty)
     ) cases in
     unique id.at "constructor" (List.map fst cases);
-    typ_name id.it ^ " =\n    " ^ String.concat "\n  | "
+    typ_name env id.it ^ " =\n    " ^ String.concat "\n  | "
       (List.map (fun (name, args) -> String.concat " " (name :: List.map parens args)) cases)
   | StructT fields ->
-    let fields = List.map (fun (a, (ty, _, _), _) -> field id.it a, render ty) fields in
+    let fields = List.map (fun (a, (ty, _, _), _) -> field env a, render ty) fields in
     unique id.at "field" (List.map fst fields);
-    typ_name id.it ^ " = <|\n    " ^ String.concat ";\n    "
+    typ_name env id.it ^ " = <|\n    " ^ String.concat ";\n    "
       (List.map (fun (name, ty) -> name ^ " : " ^ ty) fields) ^ "\n  |>"
   | AliasT _ -> error t.at "alias in a mutually recursive datatype group"
 
@@ -349,12 +373,12 @@ let pattern env args =
   let transformer = {Il.Walk.base_transformer with transform_exp; transform_types_of_exp = false} in
   let args = List.map (Il.Walk.transform_arg transformer) args in
   let guards = List.map (fun (id, e) ->
-    infix "=" (var_name id.it) (render_exp env e)) (List.rev !guards)
+    infix "=" (atom_term (var_name env id.it)) (render_exp env e)) (List.rev !guards)
   in
   List.filter_map (render_arg env) args, guards
 
 let definition env id params ty clauses =
-  let name = fun_name id.it in
+  let name = fun_name env id.it in
   let ty = signature env params (render_type env ty) in
   let clauses = List.map (fun c ->
     let DefD (_, args, expr, _) = c.it in
@@ -363,21 +387,25 @@ let definition env id params ty clauses =
   ) clauses in
   let equations =
     if List.for_all (fun (_, guards, _) -> guards = []) clauses then
-      List.map (fun (args, _, rhs) -> parens (app (typed name ty) args ^ " =\n    " ^ rhs)) clauses
+      List.mapi (fun i (args, _, rhs) ->
+        let head = if i = 0 then typed name ty else name in
+        parens ((app head args).text ^ " =\n    " ^ rhs.text)
+      ) clauses
     else
       let count = List.length (let args, _, _ = List.hd clauses in args) in
-      let vars = List.init count (fun i -> "st_arg_" ^ string_of_int i) in
+      let vars = List.init count (Hol_names.temporary env.names "arg") in
       let input = tuple ", " "()" vars in
       let rhs = List.fold_right (fun (args, guards, rhs) next ->
-        let pat = tuple ", " "()" args in
-        let rhs = app "SOME" [rhs] in
+        let pat = tuple ", " "()" (List.map (fun t -> t.text) args) in
+        let rhs = (app "SOME" [rhs]).text in
         let branch = if guards = [] then rhs else
-          "if " ^ String.concat " /\\ " guards ^ " then " ^ rhs ^ " else NONE" in
+          "if " ^ String.concat " /\\ " (List.map (at_prec 401) guards) ^ " then " ^ rhs ^ " else NONE" in
         let matching = parens ("case " ^ input ^ " of " ^ pat ^ " => " ^ branch ^
           " | _ => NONE") in
-        "case " ^ matching ^ " of SOME st_result => st_result | NONE => (" ^ next ^ ")"
+        let result = Hol_names.temporary env.names "result" 0 in
+        "case " ^ matching ^ " of SOME " ^ result ^ " => " ^ result ^ " | NONE => (" ^ next ^ ")"
       ) clauses "ARB" in
-      [parens (app (typed name ty) vars ^ " =\n    " ^ rhs)]
+      [parens ((app (typed name ty) (List.map atom_term vars)).text ^ " =\n    " ^ rhs)]
   in
   name ^ "_def", equations
 
@@ -387,18 +415,18 @@ let direct clauses =
     List.for_all (fun c -> let DefD (_, _, _, prems) = c.it in prems = []) rest
   | _ -> false
 
-let render_rule env rel rule =
+let render_rule ?types env rel rule =
   let RuleD (id, quants, _, e, ps) = rule.it in
-  let premise = String.concat " /\\\n    " (List.map (render_prem env) ps) in
-  let concl = relation_call env rel [] e in
-  let body = if ps = [] then concl else "(" ^ premise ^ ") ==>\n    " ^ concl in
+  let premise = String.concat " /\\\n      " (List.map (fun p -> at_prec 401 (render_prem env p)) ps) in
+  let concl = (relation_call ?types env rel [] e).text in
+  let body = if ps = [] then concl else premise ^ " ==>\n    " ^ concl in
   let vars = List.filter_map (fun q -> match q.it with
-    | ExpP (id, t) -> Some (typed (var_name id.it) (render_type env t))
+    | ExpP (id, t) -> Some (typed (var_name env id.it) (render_type env t))
     | TypP _ -> None
     | _ -> error q.at "non-value relation quantifier"
   ) quants in
   let body = if vars = [] then body else parens ("!" ^ String.concat " " vars ^ ". " ^ body) in
-  member_name "rule" rel.it id.it, body
+  Hol_names.rule env.names rel.it id.it, body
 
 let read_bindings = function
   | None -> {types = Names.empty; functions = Names.empty}
@@ -444,7 +472,9 @@ let string_of_script ~theory ~bindings il =
     | RecD ds -> List.fold_left collect seen ds
     | _ -> seen
   in
-  let env = {il = Il.Env.env_of_script il; wf_lemmas = List.fold_left collect NameSet.empty il} in
+  let wf_lemmas = List.fold_left collect NameSet.empty il in
+  let names = Hol_names.create ~omitted:(fun id -> NameSet.mem id wf_lemmas) il in
+  let env = {il = Il.Env.env_of_script il; names; wf_lemmas} in
   let bindings = read_bindings bindings in
   let seen_types = ref NameSet.empty and seen_functions = ref NameSet.empty in
   let type_fragment id =
@@ -458,7 +488,7 @@ let string_of_script ~theory ~bindings il =
     | None -> error id.at ("no external definition for $" ^ id.it)
     | Some b ->
       seen_functions := NameSet.add id.it !seen_functions;
-      let name = fun_name id.it in
+      let name = fun_name env id.it in
       let ty = signature env params (render_type env ty) in
       b.body ^ "\nval _ = if Term.is_const “" ^ typed name ty ^
       "” then () else raise Fail \"Missing binding for " ^ name ^ "\"\n\n"
@@ -469,7 +499,7 @@ let string_of_script ~theory ~bindings il =
     | RelD (id, _, _, _, _) when NameSet.mem id.it env.wf_lemmas -> ""
     | TypD (id, _, insts) ->
       (match inst d.at insts with
-      | {it = AliasT t; _} -> "Type " ^ typ_name id.it ^ " = “:" ^ render_type env t ^ "”\n\n"
+      | {it = AliasT t; _} -> "Type " ^ typ_name env id.it ^ " = “:" ^ render_type env t ^ "”\n\n"
       | t -> "Datatype:\n  " ^ datatype env id t ^ "\nEnd\n\n") ^
       type_fragment id
     | DecD (id, params, t, clauses) when direct clauses ->
@@ -499,11 +529,12 @@ let string_of_script ~theory ~bindings il =
   and emit_relations ds =
     let rules = List.concat_map (fun d ->
       match d.it with
-      | RelD (id, [], _, _, rules) when rules <> [] -> List.map (render_rule env id) rules
+      | RelD (id, [], _, t, first :: rest) ->
+        render_rule ~types:(tuple_types t) env id first :: List.map (render_rule env id) rest
       | _ -> error d.at "expected a relation with rules and no extra parameters"
     ) ds in
     unique (List.hd ds).at "rule" (List.map fst rules);
-    let name = match (List.hd ds).it with RelD (id, _, _, _, _) -> rel_name id.it | _ -> assert false in
+    let name = match (List.hd ds).it with RelD (id, _, _, _, _) -> rel_name env id.it | _ -> assert false in
     "Inductive " ^ name ^ ":\n" ^ String.concat "\n"
       (List.map (fun (label, body) -> "[" ^ label ^ ":]\n  " ^ body) rules) ^ "\nEnd\n\n"
   in

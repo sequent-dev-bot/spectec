@@ -1,4 +1,5 @@
 (library
   (name backend_hol4)
   (libraries il middlend xl)
-  (modules print))
+  (private_modules hol_names)
+  (modules print hol_names))

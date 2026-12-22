@@ -1,0 +1,13 @@
+type t
+
+val create : omitted:(string -> bool) -> Il.Ast.script -> t
+val atom : Xl.Atom.atom -> string
+val type_name : t -> string -> string
+val type_variable : string -> string
+val function_name : t -> string -> string
+val relation_name : t -> string -> string
+val constructor : t -> string -> Il.Ast.mixop -> string
+val field : t -> Xl.Atom.atom -> string
+val rule : t -> string -> string -> string
+val variable : t -> string -> string
+val temporary : t -> string -> int -> string
