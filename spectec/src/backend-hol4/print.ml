@@ -70,7 +70,7 @@ type env = {
   il : Il.Env.t;
   names : Hol_names.t;
   wf_lemmas : NameSet.t;
-  records : NameSet.t list;
+  records : (string * string option Names.t) list list;
 }
 
 let typ_name env = Hol_names.type_name env.names
@@ -79,8 +79,6 @@ let rel_name env = Hol_names.relation_name env.names
 let var_name env = Hol_names.variable env.names
 let constructor env = Hol_names.constructor env.names
 let field env = Hol_names.field env.names
-let field_names labels = NameSet.of_list (List.map Hol_names.atom labels)
-
 let record_fields = function
   | [{it = InstD (_, _, {it = StructT fields; _}); _}] -> Some fields
   | _ -> None
@@ -100,8 +98,9 @@ let postfix_type name args =
   in
   term 2 (operand ^ " " ^ name)
 
-let rec type_term env t =
-  let render = type_term env in
+let rec type_term ?(expand_aliases = false) env t =
+  let render = type_term ~expand_aliases env in
+  let t = if expand_aliases then reduced env t else t in
   match t.it with
   | VarT (id, []) when not (Il.Env.mem_typ env.il id) -> atom_term (Hol_names.type_variable id.it)
   | VarT (id, []) -> atom_term (typ_name env id.it)
@@ -301,9 +300,29 @@ and render_update env value path change =
   in
   update 0 value (steps path [])
 
-let unique_record env fields =
-  match List.filter (NameSet.subset fields) env.records with
-  | [_] -> true
+let record_field_type env t =
+  if Il.Free.Set.for_all (fun id -> Il.Env.Map.mem id env.il.typs) (Il.Free.free_typ t).typid
+  then Some (type_term ~expand_aliases:true env t).text
+  else None
+
+let inferred_record env id fields =
+  let matches (_, record) = List.for_all (fun (label, ty) ->
+    match Names.find_opt (Hol_names.atom label) record with
+    | None -> false
+    | Some field_ty when Option.is_some field_ty && Option.is_some ty -> ty = field_ty
+    | Some _ -> true
+  ) fields in
+  let candidates = List.filter_map (fun group ->
+    match List.filter matches group with [] -> None | records -> Some records
+  ) env.records in
+  match candidates with
+  | [[(name, _)]] -> name = id.it
+  | [(name, record)] :: _ ->
+    (* HOL4 tries record field overloads in reverse declaration order.
+       Use that priority when the fields all have fixed types. *)
+    name = id.it && List.for_all (fun (label, ty) ->
+      Option.is_some ty && Names.find (Hol_names.atom label) record = ty
+    ) fields
   | _ -> false
 
 let rec fixes_type env e =
@@ -336,13 +355,16 @@ let rec fixes_type env e =
     | _ -> false)
   | StrE (fields, _) ->
     (match (reduced env e.note).it with
-    | VarT (_, []) -> unique_record env (field_names (List.map fst fields))
+    | VarT (id, []) ->
+      inferred_record env id (List.map (fun (label, x) ->
+        label, if fixes x then record_field_type env x.note else None
+      ) fields)
     | _ -> false)
   | CompE _ ->
     (match (reduced env e.note).it with
     | VarT (id, []) ->
       (match Option.bind (Il.Env.find_opt_typ env.il id) (fun (_, insts) -> record_fields insts) with
-      | Some fields -> unique_record env (field_names (List.map (fun (a, _, _) -> a) fields))
+      | Some fields -> inferred_record env id (List.map (fun (label, _, _) -> label, None) fields)
       | None -> false)
     | _ -> false)
   | OptE (Some x) | TheE x | LiftE x | ProjE (x, _) | DotE (x, _)
@@ -489,7 +511,7 @@ let render_rule ?types env rel rule =
     | TypP _ -> None
     | _ -> error q.at "non-value relation quantifier"
   ) quants in
-  let body = if vars = [] then body else parens ("!" ^ String.concat " " vars ^ ". " ^ body) in
+  let body = if vars = [] then body else "!" ^ String.concat " " vars ^ ". " ^ body in
   Hol_names.rule env.names rel.it id.it, body
 
 let read_bindings = function
@@ -539,12 +561,21 @@ let string_of_script ~theory ~bindings il =
   let wf_lemmas = List.fold_left collect NameSet.empty il in
   let names = Hol_names.create ~omitted:(fun id -> NameSet.mem id wf_lemmas) il in
   let il_env = Il.Env.env_of_script il in
-  let records = Il.Env.Map.fold (fun _ (_, insts) records ->
-    match record_fields insts with
-    | Some fields -> field_names (List.map (fun (a, _, _) -> a) fields) :: records
-    | None -> records
-  ) il_env.typs [] in
-  let env = {il = il_env; names; wf_lemmas; records} in
+  let env = {il = il_env; names; wf_lemmas; records = []} in
+  let rec records_of_def d =
+    match d.it with
+    | TypD (id, _, insts) ->
+      (match record_fields insts with
+      | Some fields ->
+        [id.it, Names.of_list (List.map (fun (label, (t, _, _), _) ->
+          Hol_names.atom label, record_field_type env t
+        ) fields)]
+      | None -> [])
+    | RecD ds -> List.concat_map records_of_def ds
+    | _ -> []
+  in
+  let records = List.rev_map records_of_def il in
+  let env = {env with records} in
   let bindings = read_bindings bindings in
   let seen_types = ref NameSet.empty and seen_functions = ref NameSet.empty in
   let type_fragment id =

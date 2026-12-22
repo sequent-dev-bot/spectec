@@ -22,7 +22,7 @@ Definition wasm_wrap_int_def:
 End
 
 Definition wasm_signed_def:
-  wasm_signed n x = if 2 EXP (n - 1) <= x then &x - &(2 EXP n) else (&x : int)
+  (wasm_signed : num -> num -> int) n x = if 2 EXP (n - 1) <= x then &x - &(2 EXP n) else &x
 End
 
 (* after type fN *)
@@ -205,13 +205,13 @@ End
 
 (* after type sx *)
 Definition wasm_int_value_def:
-  (wasm_int_value n U x = (&x : int)) /\
+  ((wasm_int_value : num -> sx -> num -> int) n U x = &x) /\
   (wasm_int_value n sx_S x = wasm_signed n x)
 End
 
 Definition wasm_int_bounds_def:
-  (wasm_int_bounds n U = ((0, &(2 EXP n) - 1) : int # int)) /\
-  (wasm_int_bounds n sx_S = ((-&(2 EXP (n - 1)), &(2 EXP (n - 1)) - 1) : int # int))
+  ((wasm_int_bounds : num -> sx -> int # int) n U = (0, &(2 EXP n) - 1)) /\
+  (wasm_int_bounds n sx_S = (-&(2 EXP (n - 1)), &(2 EXP (n - 1)) - 1))
 End
 
 Definition wasm_saturate_def:
