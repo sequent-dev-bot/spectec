@@ -66,7 +66,12 @@ let numeral at = function
 
 type binding = {body : string; at : region}
 type bindings = {types : binding Names.t; functions : binding Names.t}
-type env = {il : Il.Env.t; names : Hol_names.t; wf_lemmas : NameSet.t}
+type env = {
+  il : Il.Env.t;
+  names : Hol_names.t;
+  wf_lemmas : NameSet.t;
+  records : NameSet.t list;
+}
 
 let typ_name env = Hol_names.type_name env.names
 let fun_name env = Hol_names.function_name env.names
@@ -74,6 +79,11 @@ let rel_name env = Hol_names.relation_name env.names
 let var_name env = Hol_names.variable env.names
 let constructor env = Hol_names.constructor env.names
 let field env = Hol_names.field env.names
+let field_names labels = NameSet.of_list (List.map Hol_names.atom labels)
+
+let record_fields = function
+  | [{it = InstD (_, _, {it = StructT fields; _}); _}] -> Some fields
+  | _ -> None
 
 let reduced env ty =
   let Ok t | Error t = Il.Eval.reduce_typ env.il ty in t
@@ -83,21 +93,32 @@ let owner env ty =
   | VarT (id, _) -> id.it
   | _ -> error ty.at ("expected a named type, got " ^ Il.Print.string_of_typ ty)
 
-let rec render_type env t =
-  let render = render_type env in
+let postfix_type name args =
+  let operand = match args with
+    | [ty] -> at_prec 2 ty
+    | tys -> parens (String.concat ", " (List.map (fun ty -> ty.text) tys))
+  in
+  term 2 (operand ^ " " ^ name)
+
+let rec type_term env t =
+  let render = type_term env in
   match t.it with
-  | VarT (id, []) when not (Il.Env.mem_typ env.il id) -> Hol_names.type_variable id.it
-  | VarT (id, []) -> typ_name env id.it
+  | VarT (id, []) when not (Il.Env.mem_typ env.il id) -> atom_term (Hol_names.type_variable id.it)
+  | VarT (id, []) -> atom_term (typ_name env id.it)
   | VarT (id, args) ->
     let args = List.map (fun a ->
       match a.it with TypA t -> render t | _ -> error a.at "dependent type argument"
     ) args in
-    parens (String.concat " " [tuple ", " "" args; typ_name env id.it])
-  | BoolT -> "bool"
-  | NumT n -> num_type n
-  | TextT -> "string"
-  | TupT ts -> tuple " # " "unit" (List.map (fun (_, t) -> render t) ts)
-  | IterT (ty, iter) -> parens (render ty ^ if iter = Opt then " option" else " list")
+    postfix_type (typ_name env id.it) args
+  | BoolT -> atom_term "bool"
+  | NumT n -> atom_term (num_type n)
+  | TextT -> atom_term "string"
+  | TupT [] -> atom_term "unit"
+  | TupT [(_, t)] -> render t
+  | TupT ts -> term 1 (String.concat " # " (List.map (fun (_, t) -> at_prec 2 (render t)) ts))
+  | IterT (ty, iter) -> postfix_type (if iter = Opt then "option" else "list") [render ty]
+
+let render_type env t = (type_term env t).text
 
 let rec signature env params result =
   let args = List.filter_map (fun p ->
@@ -198,9 +219,10 @@ let rec render_exp env e =
   | CompE (x, y) ->
     let name = owner env e.note in
     let fields = match Il.Env.find_opt_typ env.il (name $ e.at) with
-      | Some (_, [{it = InstD (_, _, {it = StructT fields; _}); _}]) -> fields
-      | _ -> error e.at "composition requires a record"
+      | Some (_, insts) -> record_fields insts
+      | None -> None
     in
+    let fields = match fields with Some fs -> fs | None -> error e.at "composition requires a record" in
     let left, right = render x, render y in
     let fields = List.map (fun (a, (ty, _, _), _) ->
       let f = field env a in
@@ -279,14 +301,58 @@ and render_update env value path change =
   in
   update 0 value (steps path [])
 
-let rec needs_type env e =
+let unique_record env fields =
+  match List.filter (NameSet.subset fields) env.records with
+  | [_] -> true
+  | _ -> false
+
+let rec fixes_type env e =
+  let fixes = fixes_type env in
   match e.it with
-  | VarE _ | BoolE _ | TextE _ | NumE (`Int _ | `Rat _) | CmpE _ | CvtE _ -> false
-  | CallE (_, args) -> List.exists (fun a -> match a.it with TypA _ -> true | _ -> false) args
-  | CaseE _ -> (match (reduced env e.note).it with VarT (_, []) -> false | _ -> true)
-  | OptE (Some x) -> needs_type env x
-  | ListE xs -> List.for_all (needs_type env) xs
-  | _ -> true
+  | VarE _ | BoolE _ | TextE _ | NumE (`Int _ | `Rat _) | CmpE _
+  | LenE _ | MemE _ | UnE (`NotOp, _, _)
+  | BinE ((`AndOp | `OrOp | `ImplOp | `EquivOp), _, _, _)
+  | BinE ((`DivOp | `ModOp), (`NatT | `IntT), _, _)
+  | BinE (`PowOp, `RatT, _, _) -> true
+  | BinE (`PowOp, _, x, _) -> fixes x
+  | BinE (_, _, x, y) -> fixes x || fixes y
+  | CallE (_, args) ->
+    List.for_all (fun a -> match a.it with TypA _ -> false | _ -> true) args
+  | CaseE (mixop, args, _) ->
+    (match (reduced env e.note).it with
+    | VarT (_, []) -> true
+    | VarT (id, _) ->
+      (match Il.Env.find_opt_typ env.il id with
+      | Some (_, [{it = InstD (params, _, {it = VariantT cases; _}); _}]) ->
+        let _, (ty, _, _), _ = List.find (fun (m, _, _) -> Il.Eq.eq_mixop mixop m) cases in
+        let fixed = List.fold_left2 (fun known arg t ->
+          if fixes arg then Il.Free.Set.union known (Il.Free.free_typ t).typid else known
+        ) Il.Free.Set.empty (tuple_exps args) (tuple_types ty) in
+        List.for_all (fun p -> match p.it with
+          | TypP id -> Il.Free.Set.mem id.it fixed
+          | _ -> false
+        ) params
+      | _ -> false)
+    | _ -> false)
+  | StrE (fields, _) ->
+    (match (reduced env e.note).it with
+    | VarT (_, []) -> unique_record env (field_names (List.map fst fields))
+    | _ -> false)
+  | CompE _ ->
+    (match (reduced env e.note).it with
+    | VarT (id, []) ->
+      (match Option.bind (Il.Env.find_opt_typ env.il id) (fun (_, insts) -> record_fields insts) with
+      | Some fields -> unique_record env (field_names (List.map (fun (a, _, _) -> a) fields))
+      | None -> false)
+    | _ -> false)
+  | OptE (Some x) | TheE x | LiftE x | ProjE (x, _) | DotE (x, _)
+  | IdxE (x, _) | SliceE (x, _, _) | UpdE (x, _, _) | ExtE (x, _, _)
+  | UnE ((`PlusOp | `MinusOp), _, x) -> fixes x
+  | CatE (x, y) | IfE (_, x, y) -> fixes x || fixes y
+  | CvtE (x, a, b) -> a <> b || fixes x
+  | TupE xs -> List.for_all fixes xs
+  | ListE xs -> List.exists fixes xs
+  | _ -> false
 
 let relation_call ?types env id args e =
   let values = tuple_exps e in
@@ -294,11 +360,9 @@ let relation_call ?types env id args e =
   let values = match types with
     | None -> List.map render values
     | Some ts ->
-      (* HOL4 reads the relation's signature from its rules. Fix the types
-         of the first conclusion's arguments with no typed binder. *)
-      List.map2 (fun t x ->
+      List.map2 (fun ty x ->
         let value = render x in
-        if needs_type env x then annotate value (render_type env t) else value
+        match ty with None -> value | Some t -> annotate value (render_type env t)
       ) ts values
   in
   app (rel_name env id.it) (List.filter_map (render_arg env) args @ values)
@@ -339,11 +403,11 @@ let datatype env id t =
   match t.it with
   | VariantT cases ->
     let cases = List.map (fun (m, (ty, _, _), _) ->
-      constructor env id.it m, List.map render (tuple_types ty)
+      constructor env id.it m, List.map (fun t -> at_prec 3 (type_term env t)) (tuple_types ty)
     ) cases in
     unique id.at "constructor" (List.map fst cases);
     typ_name env id.it ^ " =\n    " ^ String.concat "\n  | "
-      (List.map (fun (name, args) -> String.concat " " (name :: List.map parens args)) cases)
+      (List.map (fun (name, args) -> String.concat " " (name :: args)) cases)
   | StructT fields ->
     let fields = List.map (fun (a, (ty, _, _), _) -> field env a, render ty) fields in
     unique id.at "field" (List.map fst fields);
@@ -474,7 +538,13 @@ let string_of_script ~theory ~bindings il =
   in
   let wf_lemmas = List.fold_left collect NameSet.empty il in
   let names = Hol_names.create ~omitted:(fun id -> NameSet.mem id wf_lemmas) il in
-  let env = {il = Il.Env.env_of_script il; names; wf_lemmas} in
+  let il_env = Il.Env.env_of_script il in
+  let records = Il.Env.Map.fold (fun _ (_, insts) records ->
+    match record_fields insts with
+    | Some fields -> field_names (List.map (fun (a, _, _) -> a) fields) :: records
+    | None -> records
+  ) il_env.typs [] in
+  let env = {il = il_env; names; wf_lemmas; records} in
   let bindings = read_bindings bindings in
   let seen_types = ref NameSet.empty and seen_functions = ref NameSet.empty in
   let type_fragment id =
@@ -530,7 +600,15 @@ let string_of_script ~theory ~bindings il =
     let rules = List.concat_map (fun d ->
       match d.it with
       | RelD (id, [], _, t, first :: rest) ->
-        render_rule ~types:(tuple_types t) env id first :: List.map (render_rule env id) rest
+        (* HOL4 infers the signature from the whole inductive declaration.
+           Annotate a position only if none of its conclusions fixes its type. *)
+        let types = List.map Option.some (tuple_types t) in
+        let types = List.fold_left (fun types rule ->
+          let RuleD (_, _, _, conclusion, _) = rule.it in
+          List.map2 (fun ty e -> if fixes_type env e then None else ty)
+            types (tuple_exps conclusion)
+        ) types (first :: rest) in
+        render_rule ~types env id first :: List.map (render_rule env id) rest
       | _ -> error d.at "expected a relation with rules and no extra parameters"
     ) ds in
     unique (List.hd ds).at "rule" (List.map fst rules);
