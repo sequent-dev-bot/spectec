@@ -7,7 +7,8 @@ module NameSet = Set.Make (String)
 let error at = Util.Error.error at "HOL4 translation"
 
 let parens s = "(" ^ s ^ ")"
-let typed term ty = parens (term ^ " : " ^ ty)
+let ascription term ty = term ^ " : " ^ ty
+let typed term ty = parens (ascription term ty)
 
 type term = {text : string; precedence : int}
 
@@ -471,11 +472,18 @@ let definition env id params ty clauses =
     let args, guards = pattern env args in
     args, guards, render_exp env expr
   ) clauses in
+  let equation head args rhs = (app head args).text ^ " =\n    " ^ rhs in
   let equations =
     if List.for_all (fun (_, guards, _) -> guards = []) clauses then
+      let last = List.length clauses - 1 in
       List.mapi (fun i (args, _, rhs) ->
-        let head = if i = 0 then typed name ty else name in
-        parens ((app head args).text ^ " =\n    " ^ rhs.text)
+        let head = match i, args with
+          | 0, [] -> ascription name ty
+          | 0, _ -> typed name ty
+          | _ -> name
+        in
+        let rhs = if i = last && rhs.precedence = 0 then rhs.text else at_prec 451 rhs in
+        equation head args rhs
       ) clauses
     else
       let count = List.length (let args, _, _ = List.hd clauses in args) in
@@ -489,9 +497,9 @@ let definition env id params ty clauses =
         let matching = parens ("case " ^ input ^ " of " ^ pat ^ " => " ^ branch ^
           " | _ => NONE") in
         let result = Hol_names.temporary env.names "result" 0 in
-        "case " ^ matching ^ " of SOME " ^ result ^ " => " ^ result ^ " | NONE => (" ^ next ^ ")"
+        "case " ^ matching ^ " of SOME " ^ result ^ " => " ^ result ^ " | NONE => " ^ next
       ) clauses "ARB" in
-      [parens ((app (typed name ty) (List.map atom_term vars)).text ^ " =\n    " ^ rhs)]
+      [equation (typed name ty) (List.map atom_term vars) rhs]
   in
   name ^ "_def", equations
 
@@ -591,7 +599,7 @@ let string_of_script ~theory ~bindings il =
       seen_functions := NameSet.add id.it !seen_functions;
       let name = fun_name env id.it in
       let ty = signature env params (render_type env ty) in
-      b.body ^ "\nval _ = if Term.is_const “" ^ typed name ty ^
+      b.body ^ "\nval _ = if Term.is_const “" ^ ascription name ty ^
       "” then () else raise Fail \"Missing binding for " ^ name ^ "\"\n\n"
   in
   let rec emit d =
