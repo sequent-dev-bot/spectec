@@ -14,6 +14,7 @@ type target =
  | Splice of Backend_splice.Config.t
  | Interpreter of string list
  | Rocq
+ | Hol4
 
 type pass =
   | Sub
@@ -82,6 +83,7 @@ let odsts = ref []   (* output file arguments *)
 let ast_width = ref Backend_ast.Config.default.width
 let latex_macros = ref false
 let rocq_namespace = ref ""
+let hol4_bindings = ref None
 
 let print_el = ref false
 let print_elab_il = ref false
@@ -239,6 +241,10 @@ let argspec = Arg.align (
   "--prose-rst", Arg.Unit (fun () -> target := Prose false), " Generate prose";
   "--interpreter", Arg.Rest_all (fun args -> target := Interpreter args),
     " Generate interpreter";
+  "--hol4", Arg.Unit (fun () -> target := Hol4),
+    " Generate a HOL4 theory (-o NameScript.sml)";
+  "--hol4-bindings", Arg.String (fun file -> hol4_bindings := Some file),
+    " HOL4 script fragments for external definitions";
   "--rocq", Arg.Unit (fun () -> target := Rocq), " Generate Rocq Inductive Definitions (-o main.v [wf.v]: well-formedness lemmas go to wf.v, default main_wf.v)";
   "--rocq-namespace", Arg.Set_string rocq_namespace, " Logical path used by the Rocq well-formedness lemma file to import the main file";
   "--debug", Arg.Unit (fun () -> Backend_interpreter.Debugger.debug := true),
@@ -295,7 +301,7 @@ let () =
     (match !target with
     | Prose _ | Splice _ | Interpreter _ ->
       enable_pass Sideconditions;
-    | Rocq -> 
+    | Rocq | Hol4 ->
       enable_pass Sideconditions;
       enable_pass Totalize;
       enable_pass Else;
@@ -338,7 +344,7 @@ let () =
     if !print_final_il && not !print_all_il then print_il il;
 
     let al =
-      if not !print_al && !print_al_o = "" && (!target = Check || !target = Ast || !target = Latex || !target = Rocq) then []
+      if not !print_al && !print_al_o = "" && (!target = Check || !target = Ast || !target = Latex || !target = Rocq || !target = Hol4) then []
       else (
         log "Translating to AL...";
         let interp = match !target with
@@ -448,6 +454,22 @@ let () =
       Backend_interpreter.Ds.init al;
       log "Interpreting...";
       Backend_interpreter.Runner.run args
+    | Hol4 ->
+      log "HOL4 Generation...";
+      let file, theory = match !odsts with
+        | [] -> None, "SpecTec"
+        | [file] ->
+          let name = Filename.basename file in
+          let suffix = "Script.sml" in
+          if not (String.ends_with ~suffix name) then
+            raise (Sys_error "HOL4 output file must be named <theory>Script.sml");
+          Some file, String.sub name 0 (String.length name - String.length suffix)
+        | _ -> raise (Sys_error "too many HOL4 output file names")
+      in
+      let script = Backend_hol4.Print.string_of_script ~theory ~bindings:!hol4_bindings il in
+      (match file with
+      | None -> print_string script
+      | Some file -> Out_channel.with_open_text file (fun oc -> Out_channel.output_string oc script))
     | Rocq ->
       log "Rocq Generation...";
       (match !odsts with
