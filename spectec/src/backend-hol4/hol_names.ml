@@ -30,11 +30,12 @@ let builtin_types = set "num int rat real bool list option string unit prod fun 
 
 let is_letter = function 'A' .. 'Z' | 'a' .. 'z' -> true | _ -> false
 
+let identifier_char = function
+  | '0' .. '9' | '_' | '\'' | 'A' .. 'Z' | 'a' .. 'z' -> true
+  | _ -> false
+
 let identifier name =
-  let part = function
-    | ('0' .. '9' | '_' | '\'' | 'A' .. 'Z' | 'a' .. 'z') as c -> String.make 1 c
-    | c -> Printf.sprintf "_%02x" (Char.code c)
-  in
+  let part c = if identifier_char c then String.make 1 c else Printf.sprintf "_%02x" (Char.code c) in
   let s = String.to_seq name |> Seq.map part |> List.of_seq |> String.concat "" in
   if s <> "" && is_letter s.[0] then s else "name_" ^ s
 
@@ -81,7 +82,7 @@ let allocate ?(suffixes = []) reserved keys names =
     Keys.add key name names, reserve used name
   ) (names, used) (List.sort compare collisions)
 
-let create ~omitted ~composed script =
+let create ~omitted ~composed ~fragments script =
   let rec declarations acc d =
     match d.it with
     | TypD (id, _, insts) ->
@@ -161,6 +162,12 @@ let create ~omitted ~composed script =
     | _ -> used
   in
   let reserved = List.fold_left datatype_names (Set.union theorems used_variables) script in
+  (* Bindings embed SML and HOL quotations, so reserve identifier spellings in both. *)
+  let reserved = List.fold_left (fun used body ->
+    let words = String.map (fun c -> if identifier_char c then c else ' ') body in
+    List.fold_left (fun used word -> if word = "" then used else Set.add word used)
+      used (String.split_on_char ' ' words)
+  ) reserved fragments in
   let names, used_variables = allocate ~suffixes:["_def"] reserved (List.map (fun s -> Append s) composed) names in
   {names; used_variables}
 

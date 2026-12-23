@@ -610,7 +610,10 @@ let string_of_script ~theory ~bindings il =
   let omitted id = NameSet.mem id wf_lemmas in
   let il_env = Il.Env.env_of_script il in
   let composed = composed_records il_env ~omitted il in
-  let names = Hol_names.create ~omitted ~composed:(List.map fst (Names.bindings composed)) il in
+  let bindings = read_bindings bindings in
+  let binding_body _ binding bodies = binding.body :: bodies in
+  let fragments = Names.fold binding_body bindings.types (Names.fold binding_body bindings.functions []) in
+  let names = Hol_names.create ~omitted ~composed:(List.map fst (Names.bindings composed)) ~fragments il in
   let env = {il = il_env; names; wf_lemmas; records = []} in
   let rec records_of_def d =
     match d.it with
@@ -626,7 +629,6 @@ let string_of_script ~theory ~bindings il =
   in
   let records = List.rev_map records_of_def il in
   let env = {env with records} in
-  let bindings = read_bindings bindings in
   let seen_types = ref NameSet.empty and seen_functions = ref NameSet.empty in
   let type_fragment id =
     seen_types := NameSet.add id.it !seen_types;
