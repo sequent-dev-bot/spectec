@@ -77,6 +77,7 @@ type env = {
 let typ_name env = Hol_names.type_name env.names
 let fun_name env = Hol_names.function_name env.names
 let rel_name env = Hol_names.relation_name env.names
+let append_name env = Hol_names.append_name env.names
 let var_name env = Hol_names.variable env.names
 let constructor env = Hol_names.constructor env.names
 let field env = Hol_names.field env.names
@@ -84,11 +85,11 @@ let record_fields = function
   | [{it = InstD (_, _, {it = StructT fields; _}); _}] -> Some fields
   | _ -> None
 
-let reduced env ty =
-  let Ok t | Error t = Il.Eval.reduce_typ env.il ty in t
+let reduced il ty =
+  let Ok t | Error t = Il.Eval.reduce_typ il ty in t
 
 let owner env ty =
-  match (reduced env ty).it with
+  match (reduced env.il ty).it with
   | VarT (id, _) -> id.it
   | _ -> error ty.at ("expected a named type, got " ^ Il.Print.string_of_typ ty)
 
@@ -101,7 +102,7 @@ let postfix_type name args =
 
 let rec type_term ?(expand_aliases = false) env t =
   let render = type_term ~expand_aliases env in
-  let t = if expand_aliases then reduced env t else t in
+  let t = if expand_aliases then reduced env.il t else t in
   match t.it with
   | VarT (id, []) when not (Il.Env.mem_typ env.il id) -> atom_term (Hol_names.type_variable id.it)
   | VarT (id, []) -> atom_term (typ_name env id.it)
@@ -171,8 +172,8 @@ let convert at src dst value =
   | `NatT, `RealT -> app "realax$real_of_num" [value]
   | _ -> error at "unsupported numeric conversion"
 
-let record fields =
-  atom_term ("<| " ^ String.concat "; " (List.map (fun (f, v) -> f ^ " := " ^ v.text) fields) ^ " |>")
+let record ?(separator = "; ") fields =
+  atom_term ("<| " ^ String.concat separator (List.map (fun (f, v) -> f ^ " := " ^ v.text) fields) ^ " |>")
 
 let render_iter_var env (id, values) =
   typed (var_name env id.it) (render_type env (iter_element values.note))
@@ -217,24 +218,7 @@ let rec render_exp env e =
     record (List.map (fun (a, x) -> field env a, render x) fields)
   | DotE (x, a) -> select (render x) (field env a)
   | CompE (x, y) ->
-    let name = owner env e.note in
-    let fields = match Il.Env.find_opt_typ env.il (name $ e.at) with
-      | Some (_, insts) -> record_fields insts
-      | None -> None
-    in
-    let fields = match fields with Some fs -> fs | None -> error e.at "composition requires a record" in
-    let left, right = render x, render y in
-    let fields = List.map (fun (a, (ty, _, _), _) ->
-      let f = field env a in
-      let lhs, rhs = select left f, select right f in
-      let value =
-        match (reduced env ty).it with
-        | IterT (_, Opt) -> app "st_option_append" [lhs; rhs]
-        | IterT _ -> infix "++" lhs rhs
-        | _ -> error e.at ("field " ^ Hol_names.atom a ^ " is not appendable")
-      in f, value
-    ) fields in
-    record fields
+    app (append_name env (owner env e.note)) [render x; render y]
   | ListE es -> atom_term ("[" ^ String.concat "; " (List.map (fun x -> (render x).text) es) ^ "]")
   | LiftE x -> app "st_option_list" [render x]
   | MemE (x, xs) -> app "MEM" [render x; render xs]
@@ -339,7 +323,7 @@ let rec fixes_type env e =
   | CallE (_, args) ->
     List.for_all (fun a -> match a.it with TypA _ -> false | _ -> true) args
   | CaseE (mixop, args, _) ->
-    (match (reduced env e.note).it with
+    (match (reduced env.il e.note).it with
     | VarT (_, []) -> true
     | VarT (id, _) ->
       (match Il.Env.find_opt_typ env.il id with
@@ -355,19 +339,16 @@ let rec fixes_type env e =
       | _ -> false)
     | _ -> false)
   | StrE (fields, _) ->
-    (match (reduced env e.note).it with
+    (match (reduced env.il e.note).it with
     | VarT (id, []) ->
       inferred_record env id (List.map (fun (label, x) ->
         label, if fixes x then record_field_type env x.note else None
       ) fields)
     | _ -> false)
-  | CompE _ ->
-    (match (reduced env e.note).it with
-    | VarT (id, []) ->
-      (match Option.bind (Il.Env.find_opt_typ env.il id) (fun (_, insts) -> record_fields insts) with
-      | Some fields -> inferred_record env id (List.map (fun (label, _, _) -> label, None) fields)
-      | None -> false)
-    | _ -> false)
+  | CompE (x, y) ->
+    (match (reduced env.il e.note).it with
+    | VarT (_, []) -> true
+    | _ -> fixes x || fixes y)
   | OptE (Some x) | TheE x | LiftE x | ProjE (x, _) | DotE (x, _)
   | IdxE (x, _) | SliceE (x, _, _) | UpdE (x, _, _) | ExtE (x, _, _)
   | UnE ((`PlusOp | `MinusOp), _, x) -> fixes x
@@ -509,6 +490,65 @@ let direct clauses =
     List.for_all (fun c -> let DefD (_, _, _, prems) = c.it in prems = []) rest
   | _ -> false
 
+let composed_records il ~omitted script =
+  let records = ref Names.empty in
+  let collect_exp e =
+    (match e.it with
+    | CompE _ ->
+      let id = match (reduced il e.note).it with
+        | VarT (id, _) -> id
+        | _ -> error e.at "composition requires a record"
+      in
+      if not (Names.mem id.it !records) then (
+        let fields = match Option.bind (Il.Env.find_opt_typ il id) (fun (_, insts) -> record_fields insts) with
+          | Some fields -> fields
+          | None -> error e.at "composition requires a record"
+        in
+        let fields = List.map (fun (label, (ty, _, _), _) ->
+          match (reduced il ty).it with
+          | IterT (_, iter) -> label, iter
+          | _ -> error e.at ("field " ^ Hol_names.atom label ^ " is not appendable")
+        ) fields in
+        records := Names.add id.it fields !records
+      )
+    | _ -> ());
+    (), true
+  in
+  let collector = {Il.Walk.(base_collector () (fun () () -> ())) with collect_exp} in
+  let rec collect_def d =
+    match d.it with
+    | DecD (_, _, _, clauses) when direct clauses ->
+      List.iter (fun c ->
+        let DefD (_, args, e, _) = c.it in
+        List.iter (Il.Walk.collect_arg collector) args;
+        Il.Walk.collect_exp collector e
+      ) clauses
+    | RelD (id, _, _, _, rules) when not (omitted id.it) ->
+      List.iter (fun r ->
+        let RuleD (_, _, _, e, ps) = r.it in
+        Il.Walk.collect_exp collector e;
+        List.iter (Il.Walk.collect_prem collector) ps
+      ) rules
+    | RecD ds -> List.iter collect_def ds
+    | _ -> ()
+  in
+  List.iter collect_def script;
+  !records
+
+let append_definition env id args fields =
+  let name = append_name env id.it in
+  let ty = render_type env (VarT (id, args) $ id.at) in
+  let left = atom_term (Hol_names.fresh_variable env.names "left") in
+  let right = atom_term (Hol_names.fresh_variable env.names "right") in
+  let fields = List.map (fun (label, iter) ->
+    let f = field env label in
+    let lhs, rhs = select left f, select right f in
+    f, if iter = Opt then app "st_option_append" [lhs; rhs] else infix "++" lhs rhs
+  ) fields in
+  let lhs = app (typed name (String.concat " -> " [ty; ty; ty])) [left; right] in
+  "Definition " ^ name ^ "_def:\n  " ^ lhs.text ^ " =\n    " ^
+  (record ~separator:";\n       " fields).text ^ "\nEnd\n\n"
+
 let render_rule ?types env rel rule =
   let RuleD (id, quants, _, e, ps) = rule.it in
   let premise = String.concat " /\\\n      " (List.map (fun p -> at_prec 401 (render_prem env p)) ps) in
@@ -567,8 +607,10 @@ let string_of_script ~theory ~bindings il =
     | _ -> seen
   in
   let wf_lemmas = List.fold_left collect NameSet.empty il in
-  let names = Hol_names.create ~omitted:(fun id -> NameSet.mem id wf_lemmas) il in
+  let omitted id = NameSet.mem id wf_lemmas in
   let il_env = Il.Env.env_of_script il in
+  let composed = composed_records il_env ~omitted il in
+  let names = Hol_names.create ~omitted ~composed:(List.map fst (Names.bindings composed)) il in
   let env = {il = il_env; names; wf_lemmas; records = []} in
   let rec records_of_def d =
     match d.it with
@@ -592,6 +634,11 @@ let string_of_script ~theory ~bindings il =
     | None -> ""
     | Some b -> b.body ^ "\n"
   in
+  let append_fragment id insts =
+    match Names.find_opt id.it composed, insts with
+    | Some fields, [{it = InstD (_, args, _); _}] -> append_definition env id args fields
+    | _ -> ""
+  in
   let emit_binding id params ty =
     match Names.find_opt id.it bindings.functions with
     | None -> error id.at ("no external definition for $" ^ id.it)
@@ -609,7 +656,7 @@ let string_of_script ~theory ~bindings il =
     | TypD (id, _, insts) ->
       (match inst d.at insts with
       | {it = AliasT t; _} -> "Type " ^ typ_name env id.it ^ " = “:" ^ render_type env t ^ "”\n\n"
-      | t -> "Datatype:\n  " ^ datatype env id t ^ "\nEnd\n\n") ^
+      | t -> "Datatype:\n  " ^ datatype env id t ^ "\nEnd\n\n" ^ append_fragment id insts) ^
       type_fragment id
     | DecD (id, params, t, clauses) when direct clauses ->
       let name, equations = definition env id params t clauses in
@@ -628,11 +675,12 @@ let string_of_script ~theory ~bindings il =
       | {it = RelD _; _} :: _ -> emit_relations ds
       | {it = TypD _; _} :: _ ->
         let types = List.map (fun d -> match d.it with
-          | TypD (id, _, insts) -> id, datatype env id (inst d.at insts)
+          | TypD (id, _, insts) -> (id, insts), datatype env id (inst d.at insts)
           | _ -> error d.at "mixed recursive datatype group"
         ) ds in
         "Datatype:\n  " ^ String.concat ";\n  " (List.map snd types) ^ "\nEnd\n\n" ^
-        String.concat "" (List.map (fun (id, _) -> type_fragment id) types)
+        String.concat "" (List.map (fun ((id, insts), _) -> append_fragment id insts) types) ^
+        String.concat "" (List.map (fun ((id, _), _) -> type_fragment id) types)
       | _ -> error d.at "unsupported mutual definition group"
 
   and emit_relations ds =
