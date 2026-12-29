@@ -62,10 +62,13 @@ let rec available taken base n =
   let name = if n = 1 then base else base ^ "_" ^ string_of_int n in
   if taken name then available taken base (n + 1) else name
 
-let allocate ?(suffixes = []) reserved keys names =
-  let spellings name = name :: List.map ((^) name) suffixes in
-  let taken used name = List.exists (fun s -> Set.mem s used) (spellings name) in
-  let reserve used name = List.fold_left (fun used s -> Set.add s used) used (spellings name) in
+let allocate ?(suffixes = fun _ -> []) reserved keys names =
+  let taken used key name =
+    Set.mem name used || List.exists (fun s -> Set.mem (name ^ s) used) (suffixes key)
+  in
+  let reserve used key name =
+    List.fold_left (fun used s -> Set.add (name ^ s) used) (Set.add name used) (suffixes key)
+  in
   let groups = List.fold_left (fun groups k ->
     Strings.update (spelling k) (function None -> Some [k] | Some ks -> Some (k :: ks)) groups
   ) Strings.empty keys in
@@ -73,16 +76,45 @@ let allocate ?(suffixes = []) reserved keys names =
     Strings.fold (fun s keys (names, used, collisions) ->
       (* Allocate unambiguous names before choosing any qualified names. *)
       match keys with
-      | [key] when not (taken used s) -> Keys.add key s names, reserve used s, collisions
+      | [key] when not (taken used key s) -> Keys.add key s names, reserve used key s, collisions
       | _ -> names, used, List.rev_append keys collisions
     ) groups (names, reserved, [])
   in
   List.fold_left (fun (names, used) key ->
-    let name = available (taken used) (qualified key) 1 in
-    Keys.add key name names, reserve used name
+    let name = available (taken used key) (qualified key) 1 in
+    Keys.add key name names, reserve used key name
   ) (names, used) (List.sort compare collisions)
 
-let create ~omitted ~composed ~fragments script =
+let identifiers text =
+  String.map (fun c -> if identifier_char c then c else ' ') text
+  |> String.split_on_char ' ' |> List.filter ((<>) "")
+
+let fragment_definitions body =
+  let rec first_identifier = function
+    | [] -> None
+    | line :: rest ->
+      match identifiers line with
+      | name :: _ -> Some name
+      | [] -> first_identifier rest
+  in
+  let rec collect names = function
+    | [] -> names
+    | line :: rest ->
+      match identifiers line with
+      | "Definition" :: _ :: _ ->
+        let quotation = match String.index_opt line ':' with
+          | Some i -> String.sub line (i + 1) (String.length line - i - 1)
+          | None -> ""
+        in
+        (match first_identifier (quotation :: rest) with
+        | Some name -> collect (Set.add name names) rest
+        | None -> names)
+      | ("val" | "fun") :: name :: _ -> collect (Set.add name names) rest
+      | _ -> collect names rest
+  in
+  collect Set.empty (String.split_on_char '\n' body)
+
+let create ~omitted ~composed ~type_fragments ~function_fragments script =
   let rec declarations acc d =
     match d.it with
     | TypD (id, _, insts) ->
@@ -135,16 +167,7 @@ let create ~omitted ~composed ~fragments script =
   let keys = List.fold_left declarations [] script |> List.sort_uniq compare in
   let select predicate = List.filter predicate keys in
   let names, _ = allocate (Set.union keywords builtin_types) (select (function Type _ -> true | _ -> false)) Keys.empty in
-  let reserved = Set.union keywords library_names in
-  let names, terms = allocate reserved (select (function Function _ | Relation _ | Constructor _ -> true | _ -> false)) names in
   let names, _ = allocate keywords (select (function Field _ -> true | _ -> false)) names in
-  let theorem_names = Set.fold (fun name acc ->
-    List.fold_left (fun acc suffix -> Set.add (name ^ suffix) acc) acc
-      ["_def"; "_rules"; "_ind"; "_cases"; "_strongind"]
-  ) terms (Set.union reserved (set "ref nil true false")) in
-  let names, theorems = allocate theorem_names (select (function Rule _ -> true | _ -> false)) names in
-  let variables = List.fold_left variables Set.empty script |> Set.elements |> List.map (fun s -> Variable s) in
-  let names, used_variables = allocate terms variables names in
   let rec datatype_names used d =
     match d.it with
     | TypD (id, _, [{it = InstD (_, _, t); _}]) ->
@@ -154,21 +177,92 @@ let create ~omitted ~composed ~fragments script =
             let field = name ^ "_" ^ Keys.find (Field (atom a)) names in
             [field; field ^ "_fupd"]
           ) fs
-        | _ -> []
+        | VariantT _ | AliasT _ -> []
       in
-      let generated = (name ^ "_case") :: (name ^ "_size") :: fields in
-      List.fold_left (fun used s -> Set.add (s ^ "_def") (Set.add s used)) used generated
+      (match t.it with
+      | AliasT _ -> used
+      | StructT _ | VariantT _ ->
+        let generated = (name ^ "_case") :: (name ^ "_size") :: fields in
+        List.fold_left (fun used s -> Set.add (s ^ "_def") (Set.add s used)) used generated)
     | RecD ds -> List.fold_left datatype_names used ds
     | _ -> used
   in
-  let reserved = List.fold_left datatype_names (Set.union theorems used_variables) script in
-  (* Bindings embed SML and HOL quotations, so reserve identifier spellings in both. *)
-  let reserved = List.fold_left (fun used body ->
-    let words = String.map (fun c -> if identifier_char c then c else ' ') body in
-    List.fold_left (fun used word -> if word = "" then used else Set.add word used)
-      used (String.split_on_char ' ' words)
-  ) reserved fragments in
-  let names, used_variables = allocate ~suffixes:["_def"] reserved (List.map (fun s -> Append s) composed) names in
+  let term_keys = select (function Function _ | Relation _ | Constructor _ -> true | _ -> false) in
+  let library = Set.union keywords library_names in
+  let original, _ = allocate library term_keys names in
+  let type_fragments = Strings.of_list type_fragments in
+  let function_fragments = Strings.of_list function_fragments in
+  let fragments = List.map snd (Strings.bindings type_fragments @ Strings.bindings function_fragments) in
+  let fragment_words = List.concat_map identifiers fragments |> Set.of_list in
+  let defined = List.fold_left (fun names body -> Set.union names (fragment_definitions body))
+    Set.empty fragments in
+  let fragment_references = Set.diff fragment_words defined in
+  let constructors seen insts id =
+    List.fold_left (fun seen i -> match i.it with
+      | InstD (_, _, {it = VariantT cases; _}) ->
+        List.fold_left (fun seen (m, _, _) ->
+          let key = Constructor (id.it, mixop_name m) in
+          Strings.add (Keys.find key original) key seen
+        ) seen cases
+      | _ -> seen
+    ) seen insts
+  in
+  let rec referenced (seen, fixed) d =
+    let protect fragment (seen, fixed) =
+      match fragment with
+      | None -> seen, fixed
+      | Some body ->
+        let used = Set.inter fragment_references (Set.of_list (identifiers body)) in
+        seen, Strings.fold (fun name key fixed ->
+          if Set.mem name used then Keys.add key name fixed else fixed
+        ) seen fixed
+    in
+    match d.it with
+    | TypD (id, _, insts) ->
+      protect (Strings.find_opt id.it type_fragments) (constructors seen insts id, fixed)
+    | DecD (id, _, _, _) ->
+      let key = Function id.it in
+      let name = Keys.find key original in
+      let fragment = Strings.find_opt id.it function_fragments in
+      let seen, fixed = protect fragment (seen, fixed) in
+      let name, fixed = match fragment with
+        | None -> name, fixed
+        | Some body ->
+          let plain = spelling key in
+          let definitions = fragment_definitions body in
+          let name = if Set.mem plain definitions && not (Set.mem name definitions) then plain else name in
+          name, Keys.add key name fixed
+      in
+      Strings.add name key seen, fixed
+    | RecD ds ->
+      let seen = List.fold_left (fun seen d -> match d.it with
+        | TypD (id, _, insts) -> constructors seen insts id
+        | _ -> seen
+      ) seen ds in
+      List.fold_left referenced (seen, fixed) ds
+    | _ -> seen, fixed
+  in
+  let _, fixed = List.fold_left referenced (Strings.empty, Keys.empty) script in
+  let reserved = List.fold_left datatype_names library script in
+  let suffixes = function
+    | Function _ | Constructor _ -> ["_def"]
+    | Relation _ -> ["_def"; "_rules"; "_ind"; "_cases"; "_strongind"]
+    | _ -> []
+  in
+  let names, reserved = Keys.fold (fun key name (names, used) ->
+    if Set.mem name used then
+      Util.Error.error no_region "HOL4 translation" ("binding name clashes with " ^ name);
+    let used = List.fold_left (fun used s -> Set.add (name ^ s) used) (Set.add name used) (suffixes key) in
+    Keys.add key name names, used
+  ) fixed (names, reserved) in
+  let names, terms = allocate ~suffixes (Set.union reserved fragment_words)
+    (List.filter (fun k -> not (Keys.mem k fixed)) term_keys) names in
+  let names, theorems = allocate (Set.union terms (set "ref nil true false"))
+    (select (function Rule _ -> true | _ -> false)) names in
+  let variables = List.fold_left variables Set.empty script |> Set.elements |> List.map (fun s -> Variable s) in
+  let names, used_variables = allocate terms variables names in
+  let reserved = Set.union theorems used_variables in
+  let names, used_variables = allocate ~suffixes:(fun _ -> ["_def"]) reserved (List.map (fun s -> Append s) composed) names in
   {names; used_variables}
 
 let type_name names s = Keys.find (Type s) names.names
@@ -186,7 +280,7 @@ let variable names s =
   | None -> available (fun name -> Set.mem name names.used_variables) (identifier s) 1
 
 let fresh_variable names base =
-  available (fun name -> Set.mem name names.used_variables) base 1
+  available (fun name -> Set.mem name names.used_variables || Keys.mem (Variable name) names.names) base 1
 
 let temporary names base n =
   fresh_variable names (base ^ string_of_int n)

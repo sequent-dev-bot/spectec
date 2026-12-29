@@ -55,9 +55,12 @@ latex: exe
 
 TESTDIRS = $(shell ls -d test-*)
 
-.PHONY: test testpromote $(TESTDIRS) doc/example
+.PHONY: test testpromote $(TESTDIRS) doc/example test-hol4
 
-test: exe $(TESTDIRS) doc/example
+test: exe test-hol4 $(TESTDIRS) doc/example
+
+test-hol4: exe
+	dune runtest src/backend-hol4/test
 
 dunetest:
 	@echo "#### Running (dune runtest)"

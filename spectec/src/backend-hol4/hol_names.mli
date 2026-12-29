@@ -1,6 +1,9 @@
 type t
 
-val create : omitted:(string -> bool) -> composed:string list -> fragments:string list -> Il.Ast.script -> t
+val create :
+  omitted:(string -> bool) -> composed:string list ->
+  type_fragments:(string * string) list -> function_fragments:(string * string) list ->
+  Il.Ast.script -> t
 val atom : Xl.Atom.atom -> string
 val type_name : t -> string -> string
 val type_variable : string -> string

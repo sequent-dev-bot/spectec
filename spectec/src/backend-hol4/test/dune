@@ -1,0 +1,16 @@
+(rule
+  (deps translation.spectec translation.bindings.sml)
+  (action
+    (run %{exe:../../exe-spectec/main.exe} translation.spectec --hol4
+      --hol4-bindings translation.bindings.sml -o TranslationScript.sml))
+  (target TranslationScript.sml))
+
+(rule
+  (target translation.actual)
+  (action
+    (with-stdout-to %{target}
+      (run sed -e "${/^$/d;}" %{dep:TranslationScript.sml}))))
+
+(rule
+  (alias runtest)
+  (action (diff translation.expected translation.actual)))

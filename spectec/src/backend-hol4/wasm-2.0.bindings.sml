@@ -1,6 +1,7 @@
 (* bind def inv_concat_ *)
 Definition inv_concat__def:
   (inv_concat_ [] = []) /\
+  (inv_concat_ [x] = [[x]]) /\
   (inv_concat_ (x::y::xs) = [x;y] :: inv_concat_ xs)
 End
 

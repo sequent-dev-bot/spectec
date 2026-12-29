@@ -1,0 +1,103 @@
+Theory Translation
+Ancestors
+  specTecPrelude
+
+Definition width_def:
+  (width : num -> num) 32 =
+    23 /\
+  width 64 =
+    52 /\
+  width n_var =
+    0
+End
+
+Definition label_def:
+  (label : string -> num) "tag" =
+    1 /\
+  label s =
+    0
+End
+
+Definition signed_def:
+  (signed : int -> num) arg0 =
+    case arg0 of pat0 => (if pat0 = (-1 : int) then 1 else case arg0 of i => 0)
+End
+
+Definition fraction_def:
+  (fraction : rat -> num) arg0 =
+    case arg0 of pat0 => (if pat0 = ((1 / 2) : rat) then 1 else case arg0 of q => 0)
+End
+
+Datatype:
+  input =
+    DUO num num
+  | STOP
+End
+
+Definition offset_def:
+  (offset : num -> num) n = n + 10
+End
+
+
+Definition score_def:
+  (score : input -> num) arg0 =
+    let fallback0 = case arg0 of STOP => 3 | _ => case arg0 of DUO n_var m_var => 2 | _ => ARB in case arg0 of DUO n_var n_0 => (if n_var = n_0 then 1 else fallback0) | _ => fallback0
+End
+
+Datatype:
+  bucket = <|
+    ITEMS : 'Z list;
+    FLAG : 'A option
+  |>
+End
+
+Definition append_bucket_def:
+  (append_bucket : ('A, 'Z) bucket -> ('A, 'Z) bucket -> ('A, 'Z) bucket) left right =
+    <| ITEMS := left.ITEMS ++ right.ITEMS;
+       FLAG := st_option_append left.FLAG right.FLAG |>
+End
+
+Type numbers = “:(bool, num) bucket”
+
+Definition join_def:
+  (join : numbers -> numbers -> numbers) numbers_1 numbers_2 =
+    append_bucket numbers_1 numbers_2
+End
+
+Datatype:
+  tree =
+    LEAF 'Z 'A
+  | NODE (tree list)
+End
+
+Type root = “:(bool, num) tree”
+
+Definition identity_def:
+  (identity : root -> root) v_root =
+    v_root
+End
+
+Definition bucket_ITEMS_fn_def:
+  (bucket_ITEMS_fn : num -> num) n_var =
+    n_var + 1
+End
+
+Definition offset_fn_def:
+  (offset_fn : num -> num) n_var =
+    n_var + 1
+End
+
+Definition external_def:
+  (external : input -> num) STOP = offset 0 /\
+  external (DUO n m) = offset (n + m)
+End
+
+
+val _ = if Term.is_const “external : input -> num” then () else raise Fail "Missing binding for external"
+
+Inductive Accepted:
+[Accepted_offset_def:]
+  Accepted (1 : num)
+[two:]
+  Accepted 2
+End

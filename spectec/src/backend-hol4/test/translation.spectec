@@ -1,0 +1,54 @@
+var n : nat
+var m : nat
+var i : int
+var q : rat
+var s : text
+
+def $width(nat) : nat
+def $width(32) = 23
+def $width(64) = 52
+def $width(n) = 0 -- otherwise
+
+def $label(text) : nat
+def $label("tag") = 1
+def $label(s) = 0 -- otherwise
+
+def $signed(int) : nat
+def $signed(-1) = 1
+def $signed(i) = 0 -- otherwise
+
+def $fraction(rat) : nat
+def $fraction($(1 / 2)) = 1
+def $fraction(q) = 0 -- otherwise
+
+syntax input = DUO nat nat | STOP
+
+def $score(syntax X, input) : nat
+def $score(syntax X, DUO n n) = 1
+def $score(syntax X, STOP) = 3
+def $score(syntax X, DUO n m) = 2 -- otherwise
+
+syntax bucket(syntax Z, syntax A, syntax P) = { ITEMS Z*, FLAG A? }
+syntax numbers = bucket(nat, bool, text)
+
+def $join(numbers, numbers) : numbers
+def $join(numbers_1, numbers_2) = numbers_1 ++ numbers_2
+
+syntax tree(syntax Z, syntax A) = LEAF Z A | NODE tree(Z, A)*
+syntax root = tree(nat, bool)
+
+def $identity(root) : root
+def $identity(root) = root
+
+def $bucket_ITEMS(nat) : nat
+def $bucket_ITEMS(n) = $(n + 1)
+
+def $offset(nat) : nat
+def $offset(n) = $(n + 1)
+
+def $external(input) : nat
+def $external hint(builtin)
+
+relation Accepted: nat
+rule Accepted/offset_def: 1
+rule Accepted/two: 2

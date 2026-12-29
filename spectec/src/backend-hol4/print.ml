@@ -71,6 +71,8 @@ type env = {
   il : Il.Env.t;
   names : Hol_names.t;
   wf_lemmas : NameSet.t;
+  type_parameters : (int * string) list Names.t;
+  datatype_group : NameSet.t;
   records : (string * string option Names.t) list list;
 }
 
@@ -100,17 +102,72 @@ let postfix_type name args =
   in
   term 2 (operand ^ " " ^ name)
 
+let type_arguments orders id args =
+  match Names.find_opt id.it orders with
+  | Some parameters -> List.map (fun (i, _) -> List.nth args i) parameters
+  | None -> args
+
+let type_parameters script =
+  let rec declarations types d =
+    match d.it with
+    | TypD (id, _, [{it = InstD (_, args, t); _}]) ->
+      let parameters = List.mapi (fun i a -> match a.it with
+        | TypA {it = VarT (p, []); _} -> i, p.it
+        | _ -> error a.at "remaining type family"
+      ) args in
+      let fields = match t.it with
+        | AliasT ty -> [ty]
+        | StructT fs -> List.map (fun (_, (ty, _, _), _) -> ty) fs
+        | VariantT cs -> List.map (fun (_, (ty, _, _), _) -> ty) cs
+      in
+      let parameters = List.sort (fun (_, p) (_, q) ->
+        String.compare (Hol_names.type_variable p) (Hol_names.type_variable q)
+      ) parameters in
+      Names.add id.it (parameters, fields) types
+    | RecD ds -> List.fold_left declarations types ds
+    | _ -> types
+  in
+  let types = List.fold_left declarations Names.empty script in
+  let rec free_parameters orders used t =
+    match t.it with
+    | VarT (id, []) -> NameSet.add id.it used
+    | VarT (id, args) ->
+      List.fold_left (fun used a -> match a.it with
+        | TypA t -> free_parameters orders used t
+        | _ -> error a.at "dependent type argument"
+      ) used (type_arguments orders id args)
+    | IterT (t, _) -> free_parameters orders used t
+    | TupT ts -> List.fold_left (fun used (_, t) -> free_parameters orders used t) used ts
+    | BoolT | NumT _ | TextT -> used
+  in
+  (* A type argument contributes its variables only if the called type keeps that slot. *)
+  let rec close orders =
+    let next = Names.map (fun (parameters, fields) ->
+      let used = List.fold_left (free_parameters orders) NameSet.empty fields in
+      List.filter (fun (_, p) -> NameSet.mem p used) parameters
+    ) types in
+    if Names.equal (=) orders next then next else close next
+  in
+  close (Names.map (fun _ -> []) types)
+
 let rec type_term ?(expand_aliases = false) env t =
   let render = type_term ~expand_aliases env in
   let t = if expand_aliases then reduced env.il t else t in
   match t.it with
   | VarT (id, []) when not (Il.Env.mem_typ env.il id) -> atom_term (Hol_names.type_variable id.it)
-  | VarT (id, []) -> atom_term (typ_name env id.it)
+  | VarT (id, args) when NameSet.mem id.it env.datatype_group ->
+    let parameters = Names.find id.it env.type_parameters in
+    List.iter (fun (i, p) -> match (List.nth args i).it with
+      | TypA {it = VarT (actual, []); _} when actual.it = p -> ()
+      | _ -> error t.at "non-uniform recursive datatype argument"
+    ) parameters;
+    atom_term (typ_name env id.it)
   | VarT (id, args) ->
     let args = List.map (fun a ->
       match a.it with TypA t -> render t | _ -> error a.at "dependent type argument"
-    ) args in
-    postfix_type (typ_name env id.it) args
+    ) (type_arguments env.type_parameters id args) in
+    let name = typ_name env id.it in
+    if args = [] then atom_term name else postfix_type name args
   | BoolT -> atom_term "bool"
   | NumT n -> atom_term (num_type n)
   | TextT -> atom_term "string"
@@ -424,16 +481,24 @@ let inst at = function
       List.for_all (fun p -> match p.it with TypP _ -> true | _ -> false) params -> t
   | _ -> error at "remaining type family"
 
-let pattern env args =
+type definition_clause = {
+  patterns : term list;
+  guards : term list;
+  irrefutable : bool;
+  result : term;
+}
+
+let definition_clause env c =
+  let DefD (_, args, expr, premises) = c.it in
   let guards = ref [] in
   let seen = ref NameSet.empty in
   let replace (e : exp) =
-    let id = ("%pattern:" ^ string_of_int (List.length !guards)) $ e.at in
+    let id = Hol_names.temporary env.names "pat" (List.length !guards) $ e.at in
     guards := (id, e) :: !guards;
     {e with it = VarE id}
   in
   let transform_exp e = match e.it with
-    | NumE _ | TextE _ -> replace e
+    | NumE (`Int _ | `Rat _ | `Real _) -> replace e
     | VarE id when NameSet.mem id.it !seen -> replace e
     | VarE id -> seen := NameSet.add id.it !seen; e
     | _ -> e
@@ -443,21 +508,33 @@ let pattern env args =
   let guards = List.map (fun (id, e) ->
     infix "=" (atom_term (var_name env id.it)) (render_exp env e)) (List.rev !guards)
   in
-  List.filter_map (render_arg env) args, guards
+  let guards = guards @ List.filter_map (fun p -> match p.it with
+    | IfPr e -> Some (render_exp env e)
+    | ElsePr -> None
+    | _ -> error p.at "non-boolean function premise"
+  ) premises in
+  let rec irrefutable e = match e.it with
+    | VarE _ -> true
+    | TupE es -> List.for_all irrefutable es
+    | _ -> false
+  in
+  let irrefutable = List.for_all (fun a -> match a.it with
+    | ExpA e -> irrefutable e
+    | TypA _ | DefA _ -> true
+    | GramA _ -> false
+  ) args in
+  {patterns = List.filter_map (render_arg env) args; guards; irrefutable;
+   result = render_exp env expr}
 
 let definition env id params ty clauses =
   let name = fun_name env id.it in
   let ty = signature env params (render_type env ty) in
-  let clauses = List.map (fun c ->
-    let DefD (_, args, expr, _) = c.it in
-    let args, guards = pattern env args in
-    args, guards, render_exp env expr
-  ) clauses in
+  let clauses = List.map (definition_clause env) clauses in
   let equation head args rhs = (app head args).text ^ " =\n    " ^ rhs in
   let equations =
-    if List.for_all (fun (_, guards, _) -> guards = []) clauses then
+    if List.for_all (fun c -> c.guards = []) clauses then
       let last = List.length clauses - 1 in
-      List.mapi (fun i (args, _, rhs) ->
+      List.mapi (fun i {patterns = args; result = rhs; _} ->
         let head = match i, args with
           | 0, [] -> ascription name ty
           | 0, _ -> typed name ty
@@ -467,30 +544,49 @@ let definition env id params ty clauses =
         equation head args rhs
       ) clauses
     else
-      let count = List.length (let args, _, _ = List.hd clauses in args) in
+      let count = List.length (List.hd clauses).patterns in
       let vars = List.init count (Hol_names.temporary env.names "arg") in
       let input = tuple ", " "()" vars in
-      let rhs = List.fold_right (fun (args, guards, rhs) next ->
-        let pat = tuple ", " "()" (List.map (fun t -> t.text) args) in
-        let rhs = (app "SOME" [rhs]).text in
-        let branch = if guards = [] then rhs else
-          "if " ^ String.concat " /\\ " (List.map (at_prec 401) guards) ^ " then " ^ rhs ^ " else NONE" in
-        let matching = parens ("case " ^ input ^ " of " ^ pat ^ " => " ^ branch ^
-          " | _ => NONE") in
-        let result = Hol_names.temporary env.names "result" 0 in
-        "case " ^ matching ^ " of SOME " ^ result ^ " => " ^ result ^ " | NONE => " ^ next
-      ) clauses "ARB" in
-      [equation (typed name ty) (List.map atom_term vars) rhs]
+      let rec dispatch i = function
+        | [] -> atom_term "ARB"
+        | {patterns; guards; irrefutable; result} :: rest ->
+          let pat = tuple ", " "()" (List.map (fun t -> t.text) patterns) in
+          let matching rhs otherwise =
+            term 0 ("case " ^ input ^ " of " ^ pat ^ " => " ^ at_prec 1 rhs ^ otherwise)
+          in
+          let guarded next =
+            term 0 ("if " ^ String.concat " /\\ " (List.map (at_prec 401) guards) ^
+              " then " ^ at_prec 1 result ^ " else " ^ next)
+          in
+          match guards, irrefutable with
+          | [], true -> matching result ""
+          | [], false -> matching result (" | _ => " ^ (dispatch (i + 1) rest).text)
+          | _, true -> matching (guarded (dispatch (i + 1) rest).text) ""
+          | _, false ->
+            let next = dispatch (i + 1) rest in
+            let fallback = Hol_names.temporary env.names "fallback" i in
+            let body = matching (guarded fallback) (" | _ => " ^ fallback) in
+            term 0 ("let " ^ fallback ^ " = " ^ next.text ^ " in " ^ body.text)
+      in
+      [equation (typed name ty) (List.map atom_term vars) (dispatch 0 clauses).text]
   in
   name ^ "_def", equations
 
-let direct clauses =
+let direct ~guarded clauses =
+  let guards c =
+    let DefD (_, args, _, prems) = c.it in
+    List.for_all (fun p -> match p.it with IfPr _ -> guarded | _ -> false) prems &&
+    let bound = (Il.Free.free_args args).varid in
+    Il.Free.Set.subset (Il.Free.free_prems prems).varid bound
+  in
   match List.rev clauses with
-  | {it = DefD (_, _, _, ([] | [{it = ElsePr; _}])); _} :: rest ->
-    List.for_all (fun c -> let DefD (_, _, _, prems) = c.it in prems = []) rest
-  | _ -> false
+  | [] -> false
+  | last :: rest ->
+    let DefD (_, _, _, prems) = last.it in
+    (guards last || match prems with [{it = ElsePr; _}] -> true | _ -> false) &&
+    List.for_all guards rest
 
-let composed_records il ~omitted script =
+let composed_records il ~omitted ~direct_definition script =
   let records = ref Names.empty in
   let collect_exp e =
     (match e.it with
@@ -517,11 +613,12 @@ let composed_records il ~omitted script =
   let collector = {Il.Walk.(base_collector () (fun () () -> ())) with collect_exp} in
   let rec collect_def d =
     match d.it with
-    | DecD (_, _, _, clauses) when direct clauses ->
+    | DecD (id, _, _, clauses) when direct_definition id clauses ->
       List.iter (fun c ->
-        let DefD (_, args, e, _) = c.it in
+        let DefD (_, args, e, ps) = c.it in
         List.iter (Il.Walk.collect_arg collector) args;
-        Il.Walk.collect_exp collector e
+        Il.Walk.collect_exp collector e;
+        List.iter (Il.Walk.collect_prem collector) ps
       ) clauses
     | RelD (id, _, _, _, rules) when not (omitted id.it) ->
       List.iter (fun r ->
@@ -609,12 +706,14 @@ let string_of_script ~theory ~bindings il =
   let wf_lemmas = List.fold_left collect NameSet.empty il in
   let omitted id = NameSet.mem id wf_lemmas in
   let il_env = Il.Env.env_of_script il in
-  let composed = composed_records il_env ~omitted il in
   let bindings = read_bindings bindings in
-  let binding_body _ binding bodies = binding.body :: bodies in
-  let fragments = Names.fold binding_body bindings.types (Names.fold binding_body bindings.functions []) in
-  let names = Hol_names.create ~omitted ~composed:(List.map fst (Names.bindings composed)) ~fragments il in
-  let env = {il = il_env; names; wf_lemmas; records = []} in
+  let direct_definition id = direct ~guarded:(not (Names.mem id.it bindings.functions)) in
+  let composed = composed_records il_env ~omitted ~direct_definition il in
+  let fragments bindings = List.map (fun (id, binding) -> id, binding.body) (Names.bindings bindings) in
+  let names = Hol_names.create ~omitted ~composed:(List.map fst (Names.bindings composed))
+    ~type_fragments:(fragments bindings.types) ~function_fragments:(fragments bindings.functions) il in
+  let env = {il = il_env; names; wf_lemmas; type_parameters = type_parameters il;
+             datatype_group = NameSet.empty; records = []} in
   let rec records_of_def d =
     match d.it with
     | TypD (id, _, insts) ->
@@ -658,9 +757,11 @@ let string_of_script ~theory ~bindings il =
     | TypD (id, _, insts) ->
       (match inst d.at insts with
       | {it = AliasT t; _} -> "Type " ^ typ_name env id.it ^ " = “:" ^ render_type env t ^ "”\n\n"
-      | t -> "Datatype:\n  " ^ datatype env id t ^ "\nEnd\n\n" ^ append_fragment id insts) ^
+      | t ->
+        let datatype_env = {env with datatype_group = NameSet.singleton id.it} in
+        "Datatype:\n  " ^ datatype datatype_env id t ^ "\nEnd\n\n" ^ append_fragment id insts) ^
       type_fragment id
-    | DecD (id, params, t, clauses) when direct clauses ->
+    | DecD (id, params, t, clauses) when direct_definition id clauses ->
       let name, equations = definition env id params t clauses in
       "Definition " ^ name ^ ":\n  " ^ String.concat " /\\\n  " equations ^ "\nEnd\n\n"
     | DecD (id, params, ty, _) -> emit_binding id params ty
@@ -677,12 +778,22 @@ let string_of_script ~theory ~bindings il =
       | {it = RelD _; _} :: _ -> emit_relations ds
       | {it = TypD _; _} :: _ ->
         let types = List.map (fun d -> match d.it with
-          | TypD (id, _, insts) -> (id, insts), datatype env id (inst d.at insts)
+          | TypD (id, _, insts) -> id, insts
           | _ -> error d.at "mixed recursive datatype group"
         ) ds in
-        "Datatype:\n  " ^ String.concat ";\n  " (List.map snd types) ^ "\nEnd\n\n" ^
-        String.concat "" (List.map (fun ((id, insts), _) -> append_fragment id insts) types) ^
-        String.concat "" (List.map (fun ((id, _), _) -> type_fragment id) types)
+        let parameters id = List.map snd (Names.find id.it env.type_parameters) in
+        let expected = parameters (fst (List.hd types)) in
+        let datatype_group = List.fold_left (fun group (id, _) ->
+          if parameters id <> expected then
+            error id.at "mutually recursive datatypes must share their represented type parameters";
+          NameSet.add id.it group
+        ) NameSet.empty types in
+        let datatype_env = {env with datatype_group} in
+        "Datatype:\n  " ^ String.concat ";\n  " (List.map (fun (id, insts) ->
+          datatype datatype_env id (inst id.at insts)
+        ) types) ^ "\nEnd\n\n" ^
+        String.concat "" (List.map (fun (id, insts) -> append_fragment id insts) types) ^
+        String.concat "" (List.map (fun (id, _) -> type_fragment id) types)
       | _ -> error d.at "unsupported mutual definition group"
 
   and emit_relations ds =
