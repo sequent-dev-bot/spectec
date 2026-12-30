@@ -41,7 +41,10 @@ def $identity(root) : root
 def $identity(root) = root
 
 def $bucket_ITEMS(nat) : nat
-def $bucket_ITEMS(n) = $(n + 1)
+def $bucket_ITEMS hint(builtin)
+
+def $tree_case(nat) : nat
+def $tree_case hint(builtin)
 
 def $offset(nat) : nat
 def $offset(n) = $(n + 1)

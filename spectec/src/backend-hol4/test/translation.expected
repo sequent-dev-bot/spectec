@@ -46,16 +46,21 @@ End
 
 Datatype:
   bucket = <|
-    ITEMS : 'Z list;
+    ITEMS_field : 'Z list;
     FLAG : 'A option
   |>
 End
 
 Definition append_bucket_def:
   (append_bucket : ('A, 'Z) bucket -> ('A, 'Z) bucket -> ('A, 'Z) bucket) left right =
-    <| ITEMS := left.ITEMS ++ right.ITEMS;
+    <| ITEMS_field := left.ITEMS_field ++ right.ITEMS_field;
        FLAG := st_option_append left.FLAG right.FLAG |>
 End
+
+Definition bucket_empty_def:
+  (bucket_empty : (bool, num) bucket -> bool) r = (r.FLAG = NONE)
+End
+
 
 Type numbers = “:(bool, num) bucket”
 
@@ -65,22 +70,31 @@ Definition join_def:
 End
 
 Datatype:
-  tree =
+  tree_type =
     LEAF 'Z 'A
-  | NODE (tree list)
+  | NODE (tree_type list)
 End
 
-Type root = “:(bool, num) tree”
+Type root = “:(bool, num) tree_type”
 
 Definition identity_def:
   (identity : root -> root) v_root =
     v_root
 End
 
-Definition bucket_ITEMS_fn_def:
-  (bucket_ITEMS_fn : num -> num) n_var =
-    n_var + 1
+Definition bucket_ITEMS_def:
+  (bucket_ITEMS : num -> num) n = n + 1
 End
+
+
+val _ = if Term.is_const “bucket_ITEMS : num -> num” then () else raise Fail "Missing binding for bucket_ITEMS"
+
+Definition tree_case_def:
+  (tree_case : num -> num) n = n + 2
+End
+
+
+val _ = if Term.is_const “tree_case : num -> num” then () else raise Fail "Missing binding for tree_case"
 
 Definition offset_fn_def:
   (offset_fn : num -> num) n_var =
