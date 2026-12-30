@@ -28,8 +28,16 @@ def $score(syntax X, DUO n n) = 1
 def $score(syntax X, STOP) = 3
 def $score(syntax X, DUO n m) = 2 -- otherwise
 
+syntax basket = { ITEMS nat* }
+
+def $copy_basket(basket) : basket
+def $copy_basket(basket) = { ITEMS basket.ITEMS }
+
 syntax bucket(syntax Z, syntax A, syntax P) = { ITEMS Z*, FLAG A? }
 syntax numbers = bucket(nat, bool, text)
+
+def $set_items(numbers, nat*) : numbers
+def $set_items(numbers, n*) = numbers[.ITEMS = n*]
 
 def $join(numbers, numbers) : numbers
 def $join(numbers_1, numbers_2) = numbers_1 ++ numbers_2

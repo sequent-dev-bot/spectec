@@ -45,11 +45,31 @@ Definition score_def:
 End
 
 Datatype:
+  basket = <|
+    ITEMS : num list
+  |>
+End
+
+Definition basket_empty_def:
+  (basket_empty : basket -> bool) r = (r.ITEMS = [])
+End
+
+
+Definition copy_basket_def:
+  (copy_basket : basket -> basket) v_basket =
+    <| ITEMS := v_basket.ITEMS |>
+End
+
+Datatype:
   bucket = <|
     ITEMS_field : 'Z list;
     FLAG : 'A option
   |>
 End
+
+val _ = (Parse.add_record_field ("ITEMS", “bucket_ITEMS_field”);
+         Parse.overload_on ("ITEMS_fupd", “bucket_ITEMS_field_fupd”);
+         Parse.add_record_fupdate ("ITEMS", “bucket_ITEMS_field_fupd”))
 
 Definition append_bucket_def:
   (append_bucket : ('A, 'Z) bucket -> ('A, 'Z) bucket -> ('A, 'Z) bucket) left right =
@@ -58,11 +78,17 @@ Definition append_bucket_def:
 End
 
 Definition bucket_empty_def:
-  (bucket_empty : (bool, num) bucket -> bool) r = (r.FLAG = NONE)
+  (bucket_empty : (bool, num) bucket -> bool) r =
+    ((r.ITEMS = []) /\ ((r with ITEMS := [1]).ITEMS = [1]) /\ (r.FLAG = NONE))
 End
 
 
 Type numbers = “:(bool, num) bucket”
+
+Definition set_items_def:
+  (set_items : numbers -> num list -> numbers) v_numbers n_lst =
+    v_numbers with ITEMS_field updated_by (\old0. n_lst)
+End
 
 Definition join_def:
   (join : numbers -> numbers -> numbers) numbers_1 numbers_2 =

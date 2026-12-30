@@ -10,13 +10,17 @@ type key =
   | Relation of string
   | Constructor of string * string
   | Append of string
-  | Field of string
+  | Field of string * string
   | Rule of string * string
   | Variable of string
 
 module Keys = Map.Make (struct type t = key let compare = compare end)
 
-type t = {names : string Keys.t; used_variables : Set.t}
+type t = {
+  names : string Keys.t;
+  original_fields : string Keys.t;
+  used_variables : Set.t;
+}
 
 let set words = Set.of_list (String.split_on_char ' ' words)
 
@@ -46,7 +50,7 @@ let mixop_name m = Xl.Mixop.flatten m |> List.concat |> List.map atom |> String.
 
 let spelling = function
   | Append s -> "append_" ^ identifier s
-  | Type s | Function s | Relation s | Constructor (_, s) | Field s | Rule (_, s) | Variable s ->
+  | Type s | Function s | Relation s | Constructor (_, s) | Field (_, s) | Rule (_, s) | Variable s ->
     identifier s
 
 let qualified = function
@@ -55,7 +59,7 @@ let qualified = function
   | Type s -> identifier s ^ "_type"
   | Function s -> identifier s ^ "_fn"
   | Relation s -> identifier s ^ "_rel"
-  | Field s -> identifier s ^ "_field"
+  | Field (_, s) -> identifier s ^ "_field"
   | Variable s -> identifier s ^ "_var"
 
 let rec available taken base n =
@@ -130,7 +134,7 @@ let create ~omitted ~composed ~type_fragments ~function_fragments script =
         let InstD (_, _, t) = i.it in
         match t.it with
         | VariantT cases -> List.map (fun (m, _, _) -> Constructor (id.it, mixop_name m)) cases
-        | StructT fields -> List.map (fun (a, _, _) -> Field (atom a)) fields
+        | StructT _ -> []
         | AliasT _ -> []
       ) insts in
       Type id.it :: List.rev_append members acc
@@ -175,22 +179,24 @@ let create ~omitted ~composed ~type_fragments ~function_fragments script =
   let keys = List.fold_left declarations [] script |> List.sort_uniq compare in
   let select predicate = List.filter predicate keys in
   let type_keys = select (function Type _ -> true | _ -> false) in
-  let field_keys = select (function Field _ -> true | _ -> false) in
   let type_reserved = Set.union keywords builtin_types in
   let names, _ = allocate type_reserved type_keys Keys.empty in
-  let names, _ = allocate keywords field_keys names in
   let rec collect_datatypes types d =
     match d.it with
     | TypD (id, _, [{it = InstD (_, _, t); _}]) ->
       let key = Type id.it in
       (match t.it with
-      | StructT fs -> Keys.add key (List.map (fun (a, _, _) -> Field (atom a)) fs) types
+      | StructT fs -> Keys.add key (List.map (fun (a, _, _) -> Field (id.it, atom a)) fs) types
       | VariantT _ -> Keys.add key [] types
       | AliasT _ -> types)
     | RecD ds -> List.fold_left collect_datatypes types ds
     | _ -> types
   in
   let datatypes = List.fold_left collect_datatypes Keys.empty script in
+  let original_fields = Keys.fold (fun _ fields names ->
+    fst (allocate keywords fields names)
+  ) datatypes Keys.empty in
+  let names = Keys.union (fun _ name _ -> Some name) names original_fields in
   let members names key name =
     match Keys.find_opt key datatypes with
     | None -> []
@@ -280,18 +286,6 @@ let create ~omitted ~composed ~type_fragments ~function_fragments script =
     let name = Keys.find key names in
     Set.mem name fragment_words || mentions (members names key name)
   in
-  let field_owners = Keys.fold (fun key fields owners ->
-    if pinned_type key then
-      List.fold_left (fun owners field ->
-        let owner = Keys.find key names in
-        Keys.update field (function None -> Some [owner] | Some names -> Some (owner :: names)) owners
-      ) owners fields
-    else owners
-  ) datatypes Keys.empty in
-  let field_generated field name =
-    let owners = Option.value ~default:[] (Keys.find_opt field field_owners) in
-    List.concat_map (fun owner -> field_members owner name) owners
-  in
   (* Keep type and field spellings separate from the constants they generate. *)
   let mark names = List.map ((^) ":") names in
   let occupied = Set.map ((^) ":") occupied in
@@ -303,8 +297,15 @@ let create ~omitted ~composed ~type_fragments ~function_fragments script =
     ) reserved keep in
     allocate ~generated:(fun key name -> mark (generated key name)) reserved rename names |> fst
   in
-  let names = allocate_datatypes field_keys (Set.union keywords occupied)
-    (fun field name -> mentions (name :: field_generated field name)) field_generated names in
+  let names = Keys.fold (fun key fields names ->
+    if pinned_type key then
+      let owner = Keys.find key names in
+      let generated _ name = field_members owner name in
+      let reserved = Set.union keywords occupied in
+      allocate_datatypes fields reserved
+        (fun key name -> mentions (generated key name)) generated names
+    else names
+  ) datatypes names in
   let names = allocate_datatypes type_keys (Set.union type_reserved occupied)
     (fun key _ -> pinned_type key) (members names) names in
   let reserved = Keys.fold (fun key _ used ->
@@ -322,14 +323,19 @@ let create ~omitted ~composed ~type_fragments ~function_fragments script =
   let names, used_variables = allocate terms variables names in
   let reserved = Set.union theorems used_variables in
   let names, used_variables = allocate ~generated:(fun _ name -> [name ^ "_def"]) reserved (List.map (fun s -> Append s) composed) names in
-  {names; used_variables}
+  {names; original_fields; used_variables}
 
 let type_name names s = Keys.find (Type s) names.names
 let function_name names s = Keys.find (Function s) names.names
 let relation_name names s = Keys.find (Relation s) names.names
 let append_name names s = Keys.find (Append s) names.names
 let constructor names owner m = Keys.find (Constructor (owner, mixop_name m)) names.names
-let field names a = Keys.find (Field (atom a)) names.names
+let field names owner a = Keys.find (Field (owner, atom a)) names.names
+
+let field_alias names owner a =
+  let key = Field (owner, atom a) in
+  let original = Keys.find key names.original_fields in
+  if original = Keys.find key names.names then None else Some original
 let rule names owner s = Keys.find (Rule (owner, s)) names.names
 let type_variable s = "'" ^ identifier s
 

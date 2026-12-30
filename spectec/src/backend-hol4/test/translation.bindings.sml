@@ -9,9 +9,15 @@ Definition external_def:
   external (DUO n m) = offset (n + m)
 End
 
+(* after type basket *)
+Definition basket_empty_def:
+  (basket_empty : basket -> bool) r = (r.ITEMS = [])
+End
+
 (* after type bucket *)
 Definition bucket_empty_def:
-  (bucket_empty : (bool, num) bucket -> bool) r = (r.FLAG = NONE)
+  (bucket_empty : (bool, num) bucket -> bool) r =
+    ((r.ITEMS = []) /\ ((r with ITEMS := [1]).ITEMS = [1]) /\ (r.FLAG = NONE))
 End
 
 (* bind def bucket_ITEMS *)

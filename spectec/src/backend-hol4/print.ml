@@ -272,8 +272,9 @@ let rec render_exp env e =
   | OptE (Some x) -> app "SOME" [render x]
   | TheE x -> app "THE" [render x]
   | StrE (fields, _) ->
-    record (List.map (fun (a, x) -> field env a, render x) fields)
-  | DotE (x, a) -> select (render x) (field env a)
+    let id = owner env e.note in
+    record (List.map (fun (a, x) -> field env id a, render x) fields)
+  | DotE (x, a) -> select (render x) (field env (owner env x.note) a)
   | CompE (x, y) ->
     app (append_name env (owner env e.note)) [render x; render y]
   | ListE es -> atom_term ("[" ^ String.concat "; " (List.map (fun x -> (render x).text) es) ^ "]")
@@ -333,8 +334,8 @@ and render_update env value path change =
       let next = Hol_names.temporary env.names "old" depth in
       let body = update (depth + 1) (atom_term next) rest in
       match p.it with
-      | DotP (_, a) ->
-        term 460 (at_prec 461 value ^ " with " ^ field env a ^
+      | DotP (base, a) ->
+        term 460 (at_prec 461 value ^ " with " ^ field env (owner env base.note) a ^
           " updated_by " ^ at_prec 461 (lambda [next] body))
       | IdxP (_, i) -> app "st_update" [lambda [next] body; render i; value]
       | SliceP (_, i, n) -> app "st_update_slice" [lambda [next] body; render i; render n; value]
@@ -349,7 +350,7 @@ let record_field_type env t =
 
 let inferred_record env id fields =
   let matches (_, record) = List.for_all (fun (label, ty) ->
-    match Names.find_opt (Hol_names.atom label) record with
+    match Names.find_opt label record with
     | None -> false
     | Some field_ty when Option.is_some field_ty && Option.is_some ty -> ty = field_ty
     | Some _ -> true
@@ -363,7 +364,7 @@ let inferred_record env id fields =
     (* HOL4 tries record field overloads in reverse declaration order.
        Use that priority when the fields all have fixed types. *)
     name = id.it && List.for_all (fun (label, ty) ->
-      Option.is_some ty && Names.find (Hol_names.atom label) record = ty
+      Option.is_some ty && Names.find label record = ty
     ) fields
   | _ -> false
 
@@ -399,7 +400,7 @@ let rec fixes_type env e =
     (match (reduced env.il e.note).it with
     | VarT (id, []) ->
       inferred_record env id (List.map (fun (label, x) ->
-        label, if fixes x then record_field_type env x.note else None
+        field env id.it label, if fixes x then record_field_type env x.note else None
       ) fields)
     | _ -> false)
   | CompE (x, y) ->
@@ -470,7 +471,7 @@ let datatype env id t =
     typ_name env id.it ^ " =\n    " ^ String.concat "\n  | "
       (List.map (fun (name, args) -> String.concat " " (name :: args)) cases)
   | StructT fields ->
-    let fields = List.map (fun (a, (ty, _, _), _) -> field env a, render ty) fields in
+    let fields = List.map (fun (a, (ty, _, _), _) -> field env id.it a, render ty) fields in
     unique id.at "field" (List.map fst fields);
     typ_name env id.it ^ " = <|\n    " ^ String.concat ";\n    "
       (List.map (fun (name, ty) -> name ^ " : " ^ ty) fields) ^ "\n  |>"
@@ -638,7 +639,7 @@ let append_definition env id args fields =
   let left = atom_term (Hol_names.fresh_variable env.names "left") in
   let right = atom_term (Hol_names.fresh_variable env.names "right") in
   let fields = List.map (fun (label, iter) ->
-    let f = field env label in
+    let f = field env id.it label in
     let lhs, rhs = select left f, select right f in
     f, if iter = Opt then app "st_option_append" [lhs; rhs] else infix "++" lhs rhs
   ) fields in
@@ -719,8 +720,10 @@ let string_of_script ~theory ~bindings il =
     | TypD (id, _, insts) ->
       (match record_fields insts with
       | Some fields ->
-        [id.it, Names.of_list (List.map (fun (label, (t, _, _), _) ->
-          Hol_names.atom label, record_field_type env t
+        [id.it, Names.of_list (List.concat_map (fun (label, (t, _, _), _) ->
+          let ty = record_field_type env t in
+          let spellings = field env id.it label :: Option.to_list (Hol_names.field_alias names id.it label) in
+          List.map (fun name -> name, ty) spellings
         ) fields)]
       | None -> [])
     | RecD ds -> List.concat_map records_of_def ds
@@ -734,6 +737,19 @@ let string_of_script ~theory ~bindings il =
     match Names.find_opt id.it bindings.types with
     | None -> ""
     | Some b -> b.body ^ "\n"
+  in
+  let field_aliases id insts =
+    match record_fields insts with
+    | None -> ""
+    | Some fields ->
+      String.concat "" (List.filter_map (fun (label, _, _) ->
+        Option.map (fun alias ->
+          let member = typ_name env id.it ^ "_" ^ field env id.it label in
+          "val _ = (Parse.add_record_field (\"" ^ alias ^ "\", “" ^ member ^ "”);\n" ^
+          "         Parse.overload_on (\"" ^ alias ^ "_fupd\", “" ^ member ^ "_fupd”);\n" ^
+          "         Parse.add_record_fupdate (\"" ^ alias ^ "\", “" ^ member ^ "_fupd”))\n\n"
+        ) (Hol_names.field_alias env.names id.it label)
+      ) fields)
   in
   let append_fragment id insts =
     match Names.find_opt id.it composed, insts with
@@ -759,7 +775,7 @@ let string_of_script ~theory ~bindings il =
       | {it = AliasT t; _} -> "Type " ^ typ_name env id.it ^ " = “:" ^ render_type env t ^ "”\n\n"
       | t ->
         let datatype_env = {env with datatype_group = NameSet.singleton id.it} in
-        "Datatype:\n  " ^ datatype datatype_env id t ^ "\nEnd\n\n" ^ append_fragment id insts) ^
+        "Datatype:\n  " ^ datatype datatype_env id t ^ "\nEnd\n\n" ^ field_aliases id insts ^ append_fragment id insts) ^
       type_fragment id
     | DecD (id, params, t, clauses) when direct_definition id clauses ->
       let name, equations = definition env id params t clauses in
@@ -792,6 +808,7 @@ let string_of_script ~theory ~bindings il =
         "Datatype:\n  " ^ String.concat ";\n  " (List.map (fun (id, insts) ->
           datatype datatype_env id (inst id.at insts)
         ) types) ^ "\nEnd\n\n" ^
+        String.concat "" (List.map (fun (id, insts) -> field_aliases id insts) types) ^
         String.concat "" (List.map (fun (id, insts) -> append_fragment id insts) types) ^
         String.concat "" (List.map (fun (id, _) -> type_fragment id) types)
       | _ -> error d.at "unsupported mutual definition group"
