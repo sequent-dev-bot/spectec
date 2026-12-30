@@ -141,3 +141,54 @@ Inductive Accepted:
 [two:]
   Accepted 2
 End
+
+Inductive fun_item:
+[fun_item_case_0:]
+  !(ix : num). ix >= 0 ==>
+    fun_item ix ix
+End
+
+Inductive fun_build:
+[fun_build_case_0:]
+  !(n_var : num) (var_0_lst : num list). n_var = LENGTH var_0_lst /\
+      (!ix. ix < n_var ==> fun_item ix (EL ix var_0_lst)) ==>
+    fun_build n_var var_0_lst
+End
+
+Inductive fun_add:
+[fun_add_case_0:]
+  !(ix : num) (x : num) (y : num). ix >= 0 ==>
+    fun_add ix x y (ix + x + y)
+End
+
+Inductive fun_zip:
+[fun_zip_case_0:]
+  !(n_var : num) (x_lst : num list) (y_lst : num list) (var_0_lst : num list). n_var = LENGTH var_0_lst /\
+      (!ix. ix < n_var ==> fun_add ix (EL ix x_lst) (EL ix y_lst) (EL ix var_0_lst)) /\
+      n_var = LENGTH x_lst /\
+      n_var = LENGTH y_lst ==>
+    fun_zip n_var x_lst y_lst var_0_lst
+End
+
+Inductive fun_zip_count:
+[fun_zip_count_case_0:]
+  !(n_var : num) (x_lst : num list) (y_lst : num list) (var_0_lst : num list). n_var = LENGTH var_0_lst /\
+      st_all3 (\(var_0 : num) (x : num) (y : num). fun_add 0 x y var_0) var_0_lst x_lst y_lst /\
+      n_var = LENGTH x_lst /\
+      n_var = LENGTH y_lst ==>
+    fun_zip_count n_var x_lst y_lst var_0_lst
+End
+
+Inductive fun_prefix:
+[fun_prefix_case_0:]
+  !(n_var : num) (x_lst : num list) (var_0_lst : num list). n_var = LENGTH var_0_lst /\
+      (!ix. ix < n_var ==> fun_item (EL ix x_lst) (EL ix var_0_lst)) /\
+      (!ix. ix < n_var ==> ix < LENGTH x_lst) ==>
+    fun_prefix n_var x_lst var_0_lst
+End
+
+Inductive Guard:
+[count:]
+  !(n_var : num). (n_var = 0 \/ n_var > 1) ==>
+    Guard n_var
+End

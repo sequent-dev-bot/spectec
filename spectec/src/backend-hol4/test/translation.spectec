@@ -63,3 +63,29 @@ def $external hint(builtin)
 relation Accepted: nat
 rule Accepted/offset_def: 1
 rule Accepted/two: 2
+
+var ix : nat
+var x : nat
+var y : nat
+
+def $item(nat) : nat
+def $item(ix) = ix -- if ix >= 0
+
+def $build(nat) : nat*
+def $build(n) = $item(ix)^(ix<n)
+
+def $add(nat, nat, nat) : nat
+def $add(ix, x, y) = $(ix + x + y) -- if ix >= 0
+
+def $zip(nat, nat*, nat*) : nat*
+def $zip(n, x^n, y^n) = $add(ix, x, y)^(ix<n)
+
+def $zip_count(nat, nat*, nat*) : nat*
+def $zip_count(n, x^n, y^n) = $add(0, x, y)^n
+
+def $prefix(nat, nat*) : nat*
+def $prefix(n, x*) = $item((x*)[ix])^(ix<n)
+
+relation Guard: nat
+rule Guard/count: n
+  -- (if n > 1)^n

@@ -38,3 +38,9 @@ lemma obligations. HOL functions are total, so the bindings are intended
 for inputs satisfying the SpecTec types' well-formedness conditions.
 Unsupported constructs and functions requiring additional bindings produce
 translation errors.
+
+`make test-hol4` in `spectec/` generates
+`_build/default/src/backend-hol4/test/TranslationScript.sml` and checks it
+against the expected output. To check bounded iteration in HOL4, build
+`IterationChecksTheory` in a HOL4 project containing that generated script,
+`test/IterationChecksScript.sml`, and `specTecPreludeScript.sml`.

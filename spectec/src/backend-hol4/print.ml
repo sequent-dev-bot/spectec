@@ -430,27 +430,43 @@ let relation_call ?types env id args e =
   app (rel_name env id.it) (List.filter_map (render_arg env) args @ values)
 
 let rec render_prem env p =
+  let guards, body = premise_terms env p in
+  List.fold_right (infix "/\\") guards body
+
+and premise_terms env p =
   let render = render_exp env in
   match p.it with
-  | IfPr e -> render e
-  | RulePr (id, args, _, e) -> relation_call env id args e
-  | NegPr p -> term 900 ("~" ^ at_prec 901 (render_prem env p))
-  | IterPr (p, (ListN (n, Some i), vars)) ->
-    let index = var_name env i.it in
-    let body = render_prem env (substitute_indexed Il.Subst.subst_prem i vars p) in
-    forall [index] (infix "==>" (infix "<" (atom_term index) (render n)) body)
-  | IterPr (p, (_, [])) -> render_prem env p
+  | IfPr e -> [], render e
+  | RulePr (id, args, _, e) -> [], relation_call env id args e
+  | NegPr p -> [], term 900 ("~" ^ at_prec 901 (render_prem env p))
+  | IterPr (p, (ListN (n, None), [])) ->
+    [], infix "\\/" (infix "=" (render n) (number Z.zero)) (render_prem env p)
+  | IterPr (p, ((Opt | List | List1), [])) -> premise_terms env p
   | IterPr (p, (iter, vars)) ->
-    let fn = lambda (List.map (render_iter_var env) vars) (render_prem env p) in
-    let args = List.map (fun (_, values) ->
-      let xs = render values in
-      if iter = Opt then app "st_option_list" [xs] else xs
-    ) vars in
-    let op = match List.length vars with
-      | 1 -> "EVERY" | 2 -> "LIST_REL" | 3 -> "st_all3"
-      | _ -> error p.at "iteration with more than three premises"
+    let guards = match iter with
+      | ListN (n, _) ->
+        let bound = render n in
+        List.map (fun (_, values) -> infix "=" bound (app "LENGTH" [render values])) vars
+      | _ -> []
     in
-    app op (fn :: args)
+    let body = match iter with
+      | ListN (n, Some i) ->
+        let index = var_name env i.it in
+        let body = render_prem env (substitute_indexed Il.Subst.subst_prem i vars p) in
+        forall [index] (infix "==>" (infix "<" (atom_term index) (render n)) body)
+      | _ ->
+        let fn = lambda (List.map (render_iter_var env) vars) (render_prem env p) in
+        let args = List.map (fun (_, values) ->
+          let xs = render values in
+          if iter = Opt then app "st_option_list" [xs] else xs
+        ) vars in
+        let op = match List.length vars with
+          | 1 -> "EVERY" | 2 -> "LIST_REL" | 3 -> "st_all3"
+          | _ -> error p.at "iteration with more than three premises"
+        in
+        app op (fn :: args)
+    in
+    guards, body
   | LetPr _ -> error p.at "let premise"
   | ElsePr -> error p.at "otherwise must be expanded before relation emission"
 
@@ -649,7 +665,10 @@ let append_definition env id args fields =
 
 let render_rule ?types env rel rule =
   let RuleD (id, quants, _, e, ps) = rule.it in
-  let premise = String.concat " /\\\n      " (List.map (fun p -> at_prec 401 (render_prem env p)) ps) in
+  let guards, premises = List.split (List.map (premise_terms env) ps) in
+  let new_guards = List.concat guards |> Util.Lib.List.nub (=)
+    |> List.filter (fun guard -> not (List.mem guard premises)) in
+  let premise = String.concat " /\\\n      " (List.map (at_prec 401) (new_guards @ premises)) in
   let concl = (relation_call ?types env rel [] e).text in
   let body = if ps = [] then concl else premise ^ " ==>\n    " ^ concl in
   let vars = List.filter_map (fun q -> match q.it with
